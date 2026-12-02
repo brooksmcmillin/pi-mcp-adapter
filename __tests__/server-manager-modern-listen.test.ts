@@ -2,6 +2,7 @@ import { fileURLToPath } from "node:url";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate as waitForImmediate } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { updateMetadataCache, updateServerMetadata } from "../init.ts";
 import { executeCall } from "../proxy-modes.ts";
@@ -76,6 +77,7 @@ describe("McpServerManager modern subscriptions/listen", () => {
 
       await control(connection, "mutate");
       await waitFor(() => reasons.length === 3);
+      await waitForImmediate();
 
       expect(connection.tools.map(tool => tool.name)).toContain("updated_tool");
       expect(connection.prompts.map(prompt => prompt.name)).toEqual(["updated_prompt"]);
@@ -175,6 +177,7 @@ describe("McpServerManager modern subscriptions/listen", () => {
     expect(connection.resources.map(resource => resource.uri)).toEqual(["ui://fixture/updated"]);
     expect(state.toolMetadata.get("modern").map((tool: { originalName: string }) => tool.originalName)).toContain("updated_tool");
     expect(reasons).toContain("listen-recovered");
+    await waitForImmediate();
     const catalogEvents = readFileSync(join(agentDir, "mcp.log"), "utf8").split("\n")
       .filter(line => /^\S+Z adapter \[modern\] info tool-catalog: /.test(line))
       .map(line => JSON.parse(line.split("tool-catalog: ")[1]!));

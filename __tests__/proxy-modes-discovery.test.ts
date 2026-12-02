@@ -1011,16 +1011,48 @@ describe("proxy discovery", () => {
 
   it.each([false, true])("attributes a bare-name Pi fallback to the sole connected catalog (match=%s)", async liveCatalogMatch => {
     const state = createState();
+    state.config.mcpServers.offline = { command: "offline" };
+    state.config.mcpServers.disabled = { command: "disabled", disabled: true };
     const connection = {
       status: "connected", client: {}, tools: [{ name: liveCatalogMatch ? "read" : "other" }],
-    } as unknown as ReturnType<typeof state.manager.getConnection>;
-    vi.spyOn(state.manager, "getConnection").mockReturnValue(connection);
+    } as ReturnType<typeof state.manager.getConnection>;
+    const getConnection = vi.spyOn(state.manager, "getConnection").mockImplementation(name =>
+      name === "offline" ? undefined : connection,
+    );
     const result = await executeCall(state, "read", undefined, undefined, () => [{ name: "read" } as any]);
+    expect(getConnection).not.toHaveBeenCalledWith("disabled");
     expect(result.details).toMatchObject({ error: "native_tool" });
     expect(logCatalogDiagnostic).toHaveBeenLastCalledWith("demo", "tool-routing", {
       clientId: expect.any(String), outcome: "mcp-catalog-miss-pi-fallback", piActive: "unknown",
       toolRef: expect.stringMatching(/^[0-9a-f]{16}$/), revision: 0, liveCatalogMatch,
     });
+  });
+
+  it.each(["closed", "connected"] as const)("logs an unscoped miss without routing or connecting (other catalog %s)", async otherStatus => {
+    const state = createState();
+    state.config.mcpServers.other = { command: "other" };
+    const client = { callTool: vi.fn(), listTools: vi.fn() };
+    state.manager.getConnection = name => ({
+      status: name === "demo" ? "connected" : otherStatus,
+      client, tools: [{ name: "absent" }], toolsRevision: 5,
+    }) as ReturnType<typeof state.manager.getConnection>;
+    state.manager.connect = vi.fn();
+    state.manager.reconnect = vi.fn();
+    state.manager.ensureListen = vi.fn();
+
+    const result = await executeCall(state, "absent");
+
+    expect(result.details).toMatchObject({ error: "tool_not_found", hintServer: undefined });
+    expect(logCatalogDiagnostic).toHaveBeenLastCalledWith(otherStatus === "closed" ? "demo" : "adapter", "tool-routing", {
+      outcome: "mcp-catalog-miss", serverScoped: false, catalogCount: undefined,
+      toolRef: expect.stringMatching(/^[0-9a-f]{16}$/),
+      ...(otherStatus === "closed"
+        ? { clientId: expect.any(String), revision: 5, liveCatalogMatch: true }
+        : { liveCatalogMatch: "unknown" }),
+    });
+    for (const network of [state.manager.connect, state.manager.reconnect, state.manager.ensureListen, client.listTools, client.callTool]) {
+      expect(network).not.toHaveBeenCalled();
+    }
   });
 
   it.each([false, true])("logs a reconnect miss with live catalog match=%s without logging call inputs", async liveCatalogMatch => {

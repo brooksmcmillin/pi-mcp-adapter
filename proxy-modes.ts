@@ -1439,6 +1439,9 @@ export async function executeConnect(state: McpExtensionState, serverName: strin
     const prefix = state.config.settings?.toolPrefix ?? "server";
     const { metadata } = buildToolMetadata(connection.tools, connection.resources, definition, serverName, prefix, state.config.mcpServers, state.toolMetadata);
     state.toolMetadata.set(serverName, metadata);
+    if (connection.status === "connected") {
+      logToolCatalog(serverName, connection.client, { outcome: "routing-metadata-updated", revision: connection.toolsRevision ?? 0 });
+    }
     if (!connection.promptDiscoveryFailed) {
       state.promptMetadata?.set(serverName, reconstructPromptMetadata(serverName, connection.prompts ?? [], prefix, definition));
       state.promptMetadataLive?.add(serverName);
@@ -1479,10 +1482,10 @@ function logRouteMiss(state: McpExtensionState, server: string | undefined, tool
     routeLogKey ??= randomBytes(32);
     const toolRef = createHmac("sha256", routeLogKey).update(toolName).digest("hex").slice(0, 16);
     if (server === undefined) {
-      const enabled = Object.entries(state.config.mcpServers).filter(([, definition]) => !isServerDisabled(definition));
-      if (enabled.length === 1 && state.manager.getConnection(enabled[0]![0])?.status === "connected") {
-        server = enabled[0]![0];
-      }
+      const connected = Object.entries(state.config.mcpServers).filter(([name, definition]) =>
+        !isServerDisabled(definition) && state.manager.getConnection(name)?.status === "connected",
+      );
+      if (connected.length === 1) server = connected[0]![0];
     }
     const connection = server === undefined ? undefined : state.manager.getConnection(server);
     if (server !== undefined && connection?.status === "connected") {

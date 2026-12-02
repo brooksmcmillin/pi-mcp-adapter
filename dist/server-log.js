@@ -7,14 +7,24 @@ const MAX_LOG_BYTES = 5 * 1024 * 1024;
 /** Adapter stages contain only identifiers, counters, and fixed outcomes, never MCP payloads. */
 export function logCatalogDiagnostic(server, source, data) {
     try {
-        appendLogLine(getAgentPath("mcp.log"), redactTraceText(server), {
+        const serverName = redactTraceText(server);
+        const line = formatLogLine(serverName, {
             level: "info",
             logger: source,
             data: { pid: process.pid, ...data },
         }, "adapter ");
+        // All diagnostic producers enqueue here so receipt is written before its refresh and handoff events.
+        setImmediate(() => {
+            try {
+                appendLogLine(getAgentPath("mcp.log"), serverName, line);
+            }
+            catch {
+                // Diagnostics must not interrupt runtime work, even if resolving the log path fails.
+            }
+        });
     }
     catch {
-        // Diagnostics must not interrupt notification dispatch, refreshes or routing.
+        // Formatting diagnostics must not interrupt notification dispatch, refreshes or routing.
     }
 }
 /**
@@ -22,15 +32,17 @@ export function logCatalogDiagnostic(server, source, data) {
  * Pi's built-in MCP uses. Several Pi processes share the file, so each message is one synchronous append.
  */
 export function appendServerLogMessage(path, serverName, params) {
-    appendLogLine(path, serverName, params, "");
+    appendLogLine(path, serverName, formatLogLine(serverName, params, ""));
 }
-function appendLogLine(path, serverName, params, provenance) {
+function formatLogLine(serverName, params, provenance) {
     // Servers control logger and data; neither may start a line that looks like another server's entry.
     // A checked-out project config is another writer's input, so the name gets the same treatment.
     const server = serverName.replace(/[\p{Cc}\u2028\u2029]/gu, " ");
     const source = params.logger ? ` ${params.logger.replace(/[\p{Cc}\u2028\u2029]/gu, " ")}:` : "";
     const text = (typeof params.data === "string" ? params.data : JSON.stringify(params.data)).replace(/\r\n|[\r\n\v\f\u001c-\u001e\u0085\u2028\u2029]/g, "\n    ");
-    const line = `${new Date().toISOString()} ${provenance}[${server}] ${params.level}${source} ${text}\n`;
+    return `${new Date().toISOString()} ${provenance}[${server}] ${params.level}${source} ${text}\n`;
+}
+function appendLogLine(path, serverName, line) {
     try {
         mkdirSync(dirname(path), { recursive: true });
         if ((statSync(path, { throwIfNoEntry: false })?.size ?? 0) > MAX_LOG_BYTES)

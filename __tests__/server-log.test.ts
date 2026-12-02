@@ -3,8 +3,9 @@ import * as agentDirPaths from "../agent-dir.ts";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate as waitForImmediate } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { McpServerManager } from "../server-manager.ts";
+import { logToolCatalog, McpServerManager } from "../server-manager.ts";
 import { appendServerLogMessage, logCatalogDiagnostic } from "../server-log.ts";
 
 const fixture = fileURLToPath(new URL("./fixtures/logging-server.mjs", import.meta.url));
@@ -16,6 +17,7 @@ describe("server log messages", () => {
 
   afterEach(async () => {
     await manager?.closeAll();
+    await waitForImmediate();
     if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     if (agentDir) rmSync(agentDir, { recursive: true, force: true });
@@ -42,7 +44,7 @@ describe("server log messages", () => {
     expect(readFileSync(path, "utf8")).toMatch(/^\S+Z \[real\] info db 2026-10-18T00:00:00\.000Z \[other\]: a\n {4}b\n$/);
   });
 
-  it("keeps server-authored messages distinct from adapter diagnostics even with identical fields", () => {
+  it("keeps server-authored messages distinct from adapter diagnostics even with identical fields", async () => {
     agentDir = mkdtempSync(join(tmpdir(), "server-log-agent-"));
     process.env.PI_CODING_AGENT_DIR = agentDir;
     const path = join(agentDir, "mcp.log");
@@ -51,6 +53,7 @@ describe("server log messages", () => {
       level: "info", logger: "tool-catalog", data: { pid: process.pid, ...diagnostic },
     });
     logCatalogDiagnostic("db-server", "tool-catalog", diagnostic);
+    await waitForImmediate();
 
     const [server, adapter] = readFileSync(path, "utf8").trimEnd().split("\n");
     expect(server).toMatch(/^\S+Z \[db-server\] /);
@@ -71,11 +74,46 @@ describe("server log messages", () => {
     for (const separator of separators) expect(text).not.toContain(separator);
   });
 
-  it("does not propagate a failure resolving the diagnostic log path", () => {
-    const getPath = vi.spyOn(agentDirPaths, "getAgentPath").mockImplementation(() => { throw new Error("cwd removed"); });
+  it("defers mcp.log I/O off SDK tools/list_changed dispatch and preserves diagnostic order", async () => {
+    agentDir = mkdtempSync(join(tmpdir(), "server-log-agent-"));
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    const client = new McpServerManager()["createClient"]("db-server", { command: "db" });
+    const getPath = vi.spyOn(agentDirPaths, "getAgentPath");
     try {
-      expect(() => logCatalogDiagnostic("db-server", "tool-catalog", { outcome: "notification-received" })).not.toThrow();
-      expect(getPath).toHaveBeenCalledWith("mcp.log");
+      const dispatched = new Promise<void>(resolve => {
+        client.setNotificationHandler("notifications/tools/list_changed", () => {
+          logToolCatalog("db-server", client, { outcome: "catalog-updated" });
+          resolve();
+        });
+      });
+      client["_onnotification"]({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+      logCatalogDiagnostic("adapter", "tool-routing", { outcome: "mcp-catalog-miss" });
+      expect(getPath).not.toHaveBeenCalled();
+
+      await dispatched;
+      await waitForImmediate();
+      const log = readFileSync(join(agentDir, "mcp.log"), "utf8");
+      expect([...log.matchAll(/"outcome":"([^"]+)"/g)].map(match => match[1])).toEqual([
+        "notification-received", "mcp-catalog-miss", "catalog-updated",
+      ]);
+    } finally {
+      getPath.mockRestore();
+    }
+  });
+
+  it("isolates a deferred diagnostic log path failure from later writes", async () => {
+    agentDir = mkdtempSync(join(tmpdir(), "server-log-agent-"));
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    const getPath = vi.spyOn(agentDirPaths, "getAgentPath").mockImplementationOnce(() => { throw new Error("cwd removed"); });
+    try {
+      logCatalogDiagnostic("db-server", "tool-catalog", { outcome: "notification-received" });
+      logCatalogDiagnostic("db-server", "tool-catalog", { outcome: "catalog-updated" });
+      expect(getPath).not.toHaveBeenCalled();
+      await waitForImmediate();
+      expect(getPath).toHaveBeenCalledTimes(2);
+      const log = readFileSync(join(agentDir, "mcp.log"), "utf8");
+      expect(log).not.toContain("notification-received");
+      expect(log).toContain("catalog-updated");
     } finally {
       getPath.mockRestore();
     }
