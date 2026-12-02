@@ -26,12 +26,13 @@ import {
   type MetadataCache,
   type ServerCacheEntry,
 } from "./metadata-cache.ts";
-import { McpServerManager, isTransientHttpConnectError, type ServerConnection } from "./server-manager.ts";
+import { McpServerManager, isTransientHttpConnectError, logToolCatalog, type ServerConnection } from "./server-manager.ts";
 import { buildToolMetadata, ownTools, totalToolCount, unavailableAppNotes } from "./tool-metadata.ts";
 import { resourceNameToToolName } from "./resource-tools.ts";
 import { UiResourceHandler } from "./ui-resource-handler.ts";
 import { formatMcpFooterStatus, formatMcpStatus, openUrl, parallelLimit, providerSignInMessage, sanitizeTerminalText, terminalHyperlink } from "./utils.ts";
 import { logger } from "./logger.ts";
+import { logCatalogDiagnostic } from "./server-log.ts";
 import { abortable, throwIfAborted } from "./abort.ts";
 import { getAuthStorageOptions } from "./mcp-auth.ts";
 import { createOAuthRuntime, hasPendingAuth, shutdownOAuth, type McpOAuthRuntime } from "./mcp-auth-flow.ts";
@@ -562,6 +563,7 @@ export async function initializeMcp(
 
     const { metadata, failedTools } = buildToolMetadata(connection.tools, connection.resources, definition, name, prefix, config.mcpServers, startupKnownMetadata, true);
     toolMetadata.set(name, withExecutorAppMetadata(state, name, metadata));
+    logToolCatalog(name, connection.client, { outcome: "routing-metadata-updated", revision: connection.toolsRevision ?? 0 });
     resourceCounts.set(name, connection.resources.length);
     if (!connection.promptDiscoveryFailed) {
       promptMetadata.set(name, reconstructPromptMetadata(name, connection.prompts ?? [], prefix, definition));
@@ -763,6 +765,7 @@ export function updateServerMetadata(state: McpExtensionState, serverName: strin
 
   const { metadata } = buildToolMetadata(connection.tools, connection.resources, definition, serverName, prefix, state.config.mcpServers, state.toolMetadata);
   state.toolMetadata.set(serverName, withExecutorAppMetadata(state, serverName, metadata));
+  logToolCatalog(serverName, connection.client, { outcome: "routing-metadata-updated", revision: connection.toolsRevision ?? 0 });
   state.resourceCounts?.set(serverName, connection.resources.length);
   if (!connection.promptDiscoveryFailed) {
     state.promptMetadata?.set(serverName, reconstructPromptMetadata(serverName, connection.prompts ?? [], prefix, definition));
@@ -1097,6 +1100,7 @@ function restoreCachedMetadata(
   const definition = state.config.mcpServers[serverName]!;
   const prefix = state.config.settings?.toolPrefix ?? "server";
   state.toolMetadata.set(serverName, reconstructToolMetadata(serverName, entry, prefix, definition, state.config.mcpServers, cache, selectorIndex));
+  setImmediate(() => logCatalogDiagnostic(serverName, "tool-catalog", { outcome: "routing-metadata-updated", source: "cache" }));
   if (Array.isArray(entry.resources)) state.resourceCounts.set(serverName, entry.resources.length);
   if (entry.prompts?.length) state.promptMetadata.set(serverName, reconstructPromptMetadata(serverName, entry.prompts, prefix, definition));
   if (entry.instructions) state.serverInstructions.set(serverName, entry.instructions);

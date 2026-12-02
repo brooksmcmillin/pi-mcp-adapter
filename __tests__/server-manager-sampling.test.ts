@@ -7,6 +7,12 @@ const mocks = vi.hoisted(() => ({
   transports: [] as any[],
   open: vi.fn(async () => undefined),
   attachTaskSession: vi.fn(async (_options: any) => undefined),
+  logCatalogDiagnostic: vi.fn(),
+}));
+
+vi.mock("../server-log.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../server-log.ts")>()),
+  logCatalogDiagnostic: mocks.logCatalogDiagnostic,
 }));
 
 vi.mock("../mcp-tasks.ts", async (importOriginal) => ({
@@ -53,6 +59,7 @@ describe("McpServerManager sampling", () => {
     mocks.transports.length = 0;
     mocks.open.mockClear();
     mocks.attachTaskSession.mockClear();
+    mocks.logCatalogDiagnostic.mockClear();
   });
 
   afterEach(() => {
@@ -384,6 +391,10 @@ describe("McpServerManager sampling", () => {
     }));
     expect(connection.tools).toEqual(freshTools);
     expect(metadataChanged).toHaveBeenCalledWith("demo", "keep-alive-refresh");
+    expect(mocks.logCatalogDiagnostic).toHaveBeenLastCalledWith("demo", "tool-catalog", {
+      clientId: expect.any(String), trigger: "keep-alive-refresh", outcome: "catalog-updated",
+      revision: 1, previousCount: 0, toolCount: 1, publication: "delivered",
+    });
 
     metadataChanged.mockClear();
     client.listTools.mockResolvedValueOnce({ tools: freshTools });
@@ -433,6 +444,9 @@ describe("McpServerManager sampling", () => {
     mocks.clients[0].listTools.mockResolvedValueOnce({ tools: freshTools });
 
     await expect(manager.refreshTools("demo", connection)).rejects.toBe(publicationError);
+    expect(mocks.logCatalogDiagnostic).toHaveBeenLastCalledWith("demo", "tool-catalog", {
+      clientId: expect.any(String), trigger: "keep-alive-refresh", outcome: "publication-failed", revision: 1,
+    });
     expect(connection.tools).toEqual([]);
 
     mocks.clients[0].listTools.mockResolvedValueOnce({ tools: freshTools });
@@ -455,6 +469,9 @@ describe("McpServerManager sampling", () => {
 
     expect(metadataChanged).toHaveBeenNthCalledWith(1, "demo", "session-reconnect");
     expect(metadataChanged).toHaveBeenNthCalledWith(2, "demo", "session-reconnect");
+    expect(mocks.logCatalogDiagnostic).toHaveBeenLastCalledWith("demo", "tool-catalog", {
+      clientId: expect.any(String), trigger: "publication-retry", outcome: "publication-delivered", revision: 0, kind: "other",
+    });
   });
 
   it("pings keep-alive connections whose negotiated server has no tools capability", async () => {
@@ -482,10 +499,25 @@ describe("McpServerManager sampling", () => {
     client.listTools.mockRejectedValueOnce(timeout);
 
     await expect(manager.refreshTools("demo", connection)).resolves.toBe("refresh-timeout");
+    expect(mocks.logCatalogDiagnostic).toHaveBeenLastCalledWith("demo", "tool-catalog", {
+      clientId: expect.any(String), trigger: "keep-alive-refresh", outcome: "refresh-failed", errorCode: SdkErrorCode.RequestTimeout,
+    });
 
     client.getServerCapabilities.mockReturnValue({ resources: {} });
     client.ping = vi.fn(async () => { throw timeout; });
     await expect(manager.refreshTools("demo", connection)).rejects.toBe(timeout);
+  });
+
+  it("logs a listen-repair tool-list rejection without replacing the catalog", async () => {
+    const { McpServerManager } = await import("../server-manager.ts");
+    const manager = new McpServerManager();
+    const connection = await manager.connect("demo", { command: "node", args: ["server.js"] });
+    mocks.clients[0].listTools.mockRejectedValueOnce(new Error("private upstream detail"));
+    await expect(manager["reconcileCatalogAfterListen"]("demo", connection)).resolves.toBe(false);
+    expect(connection.tools).toEqual([]);
+    expect(mocks.logCatalogDiagnostic).toHaveBeenLastCalledWith("demo", "tool-catalog", {
+      clientId: expect.any(String), trigger: "listen-recovered", outcome: "refresh-failed", errorCode: undefined,
+    });
   });
 
   it.each([
@@ -522,6 +554,26 @@ describe("McpServerManager sampling", () => {
 
     expect(metadataChanged).toHaveBeenCalledTimes(2);
     expect(metadataChanged).toHaveBeenNthCalledWith(2, "demo", reason);
+    expect(mocks.logCatalogDiagnostic).toHaveBeenLastCalledWith("demo", "tool-catalog", {
+      clientId: expect.any(String), trigger: "publication-retry", outcome: "publication-delivered",
+      revision: kind === "tools" ? 1 : 0, kind,
+    });
+  });
+
+  it("logs a failed publication retry, preserves the rejection, and retries later", async () => {
+    const { McpServerManager } = await import("../server-manager.ts");
+    const manager = new McpServerManager();
+    const connection = await manager.connect("demo", { command: "node", args: ["server.js"] });
+    const error = new Error("private detail");
+    const listener = vi.fn().mockImplementationOnce(() => { throw error; }).mockImplementationOnce(() => { throw error; });
+    manager.setMetadataListChangedListener(listener);
+    expect(manager.publishMetadataChanged("demo", connection, "tools-list-changed")).toBe(false);
+    await expect(manager.refreshTools("demo", connection)).rejects.toBe(error);
+    expect(mocks.logCatalogDiagnostic).toHaveBeenLastCalledWith("demo", "tool-catalog", {
+      clientId: expect.any(String), trigger: "publication-retry", outcome: "publication-failed", revision: 0, kind: "tools",
+    });
+    await expect(manager.refreshTools("demo", connection)).resolves.toBe("unchanged");
+    expect(listener).toHaveBeenCalledTimes(3);
   });
 
   it("retries queued metadata publication after a no-tools ping", async () => {
@@ -558,6 +610,10 @@ describe("McpServerManager sampling", () => {
 
     await expect(refresh).resolves.toBe("superseded");
     expect(connection.tools).toEqual(notificationTools);
+    expect(mocks.logCatalogDiagnostic).toHaveBeenLastCalledWith("demo", "tool-catalog", {
+      clientId: expect.any(String), trigger: "keep-alive-refresh", outcome: "refresh-discarded",
+      revision: 0, reason: "revision-changed",
+    });
   });
 
   it("logs list-change callback errors without replacing cached metadata", async () => {
@@ -565,13 +621,45 @@ describe("McpServerManager sampling", () => {
     const manager = new McpServerManager();
     await manager.connect("demo", { command: "node", args: ["server.js"] });
     const client = mocks.clients[0];
-    const error = new Error("refresh failed");
+    const { SdkError } = await import("@modelcontextprotocol/client");
+    const error = new SdkError(-32603, "private upstream detail");
+    const published = vi.fn();
+    manager.setMetadataListChangedListener(published);
 
     client.options.listChanged.tools.onChanged(error, null);
     client.options.listChanged.resources.onChanged(error, null);
 
     expect(manager.getConnection("demo")?.tools).toEqual([]);
     expect(manager.getConnection("demo")?.resources).toEqual([]);
+    expect(published).not.toHaveBeenCalled();
+    expect(mocks.logCatalogDiagnostic).toHaveBeenLastCalledWith("demo", "tool-catalog", {
+      clientId: expect.any(String), trigger: "notification-refresh", outcome: "refresh-failed", errorCode: -32603,
+    });
+
+    const tools = [{ name: "new_tool", description: "private description" }];
+    client.options.listChanged.tools.onChanged(null, tools);
+    expect(manager.getConnection("demo")?.tools).toEqual(tools);
+    expect(published).toHaveBeenCalledWith("demo", "tools-list-changed");
+    expect(mocks.logCatalogDiagnostic).toHaveBeenLastCalledWith("demo", "tool-catalog", {
+      clientId: expect.any(String), trigger: "notification-refresh", outcome: "catalog-updated", revision: 1,
+      previousCount: 0, toolCount: 1, publication: "delivered",
+    });
+  });
+
+  it("logs approval refresh errors and preserves the rejection for the approval handler", async () => {
+    const { McpServerManager } = await import("../server-manager.ts");
+    const manager = new McpServerManager();
+    await manager.connect("demo", { command: "node", args: ["server.js"] });
+    const client = mocks.clients[0];
+    const { SdkError } = await import("@modelcontextprotocol/client");
+    const error = new SdkError(-32603, "private approval refresh error");
+    client.listTools.mockRejectedValueOnce(error);
+
+    await expect(manager["refreshToolsAfterApproval"]("demo", client)).rejects.toBe(error);
+    expect(manager.getConnection("demo")?.tools).toEqual([]);
+    expect(mocks.logCatalogDiagnostic).toHaveBeenLastCalledWith("demo", "tool-catalog", {
+      clientId: expect.any(String), trigger: "approval-refresh", outcome: "refresh-failed", errorCode: -32603,
+    });
   });
 
   it("expands environment variables and tilde in stdio cwd", async () => {

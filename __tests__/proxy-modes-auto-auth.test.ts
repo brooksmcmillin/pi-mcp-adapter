@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   updateStatusBar: vi.fn(),
   clearFailure: vi.fn(),
   recordFailure: vi.fn(),
+  logCatalogDiagnostic: vi.fn(),
   clients: [] as any[],
   transports: [] as any[],
   connectImpl: vi.fn(),
@@ -74,6 +75,11 @@ vi.mock("../npx-resolver.ts", () => ({
   resolveNpxBinary: vi.fn(async () => null),
 }));
 
+vi.mock("../server-log.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../server-log.ts")>()),
+  logCatalogDiagnostic: mocks.logCatalogDiagnostic,
+}));
+
 describe("proxy auto auth", () => {
   beforeEach(() => {
     vi.resetModules();
@@ -86,6 +92,7 @@ describe("proxy auto auth", () => {
     mocks.updateStatusBar.mockReset();
     mocks.clearFailure.mockReset();
     mocks.recordFailure.mockReset();
+    mocks.logCatalogDiagnostic.mockReset();
     mocks.clients.length = 0;
     mocks.transports.length = 0;
     mocks.connectImpl.mockReset().mockResolvedValue(undefined);
@@ -97,27 +104,24 @@ describe("proxy auto auth", () => {
     });
   });
 
-  it("refreshes an already connected server instead of reusing stale metadata", async () => {
+  it.each(["connect", "reconnect"] as const)("publishes fresh routing metadata and traces the live client on explicit %s", async method => {
     const { executeConnect } = await import("../proxy-modes.ts");
+    const { logToolCatalog } = await import("../server-manager.ts");
 
-    const stale = {
-      status: "connected",
-      tools: [{ name: "old", description: "Old tool" }],
-      resources: [],
-    };
     const fresh = {
       status: "connected",
+      client: {} as Parameters<typeof logToolCatalog>[1],
+      toolsRevision: 7,
       tools: [{ name: "fresh", description: "Fresh tool" }],
       resources: [],
     };
+    const stale = { ...fresh, client: {} as typeof fresh.client, toolsRevision: 3, tools: [{ name: "old", description: "Old tool" }] };
     const manager = {
-      getConnection: vi.fn(() => fresh),
-      connect: vi.fn(async () => {
-        throw new Error("connect should not reuse the stale connection");
-      }),
+      getConnection: vi.fn<() => typeof fresh | undefined>(() => fresh),
+      connect: vi.fn(async () => fresh),
       reconnect: vi.fn(async () => fresh),
     };
-    manager.getConnection.mockReturnValueOnce(stale);
+    manager.getConnection.mockReturnValueOnce(method === "reconnect" ? stale : undefined);
 
     const state = {
       config: { mcpServers: { demo: { command: "node", args: ["server.js"] } } },
@@ -128,13 +132,24 @@ describe("proxy auto auth", () => {
       ui: undefined,
     } as any;
 
+    logToolCatalog("demo", fresh.client, { outcome: "catalog-loaded" });
+    const clientId = mocks.logCatalogDiagnostic.mock.lastCall?.[2].clientId;
+    expect(clientId).toEqual(expect.any(String));
     const result = await executeConnect(state, "demo");
 
-    expect(manager.reconnect).toHaveBeenCalledWith("demo", state.config.mcpServers.demo, stale, undefined);
-    expect(manager.connect).not.toHaveBeenCalled();
+    if (method === "reconnect") {
+      expect(manager.reconnect).toHaveBeenCalledWith("demo", state.config.mcpServers.demo, stale, undefined);
+      expect(manager.connect).not.toHaveBeenCalled();
+    } else {
+      expect(manager.connect).toHaveBeenCalledWith("demo", state.config.mcpServers.demo, undefined);
+      expect(manager.reconnect).not.toHaveBeenCalled();
+    }
     expect(result.details).toMatchObject({ mode: "list", server: "demo", count: 1 });
     expect(result.content[0].text).toContain("demo_fresh");
     expect(state.toolMetadata.get("demo")?.[0]).toMatchObject({ originalName: "fresh" });
+    expect(mocks.logCatalogDiagnostic).toHaveBeenLastCalledWith("demo", "tool-catalog", {
+      clientId, outcome: "routing-metadata-updated", revision: 7,
+    });
   });
 
   it("keeps a same-server tool when another current sibling matches the selector", async () => {

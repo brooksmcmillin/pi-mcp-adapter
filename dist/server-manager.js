@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync, statSync } from "node:fs";
 import { BlockList, isIP } from "node:net";
 import { basename } from "node:path";
@@ -19,7 +20,7 @@ import { explainRegistrationRejection, extractOAuthConfig } from "./mcp-auth-flo
 import { captureOAuthAuthority, inspectAuthForUrl, invalidateAuthEntryCache, } from "./mcp-auth.js";
 import { getBearerTokenForUrl } from "./mcp-bearer-store.js";
 import { handleSamplingRequest, registerSamplingHandler } from "./sampling-handler.js";
-import { appendServerLogMessage } from "./server-log.js";
+import { appendServerLogMessage, logCatalogDiagnostic } from "./server-log.js";
 import { getAgentPath } from "./agent-dir.js";
 import { handleElicitationRequest, handleFormElicitation, handleUrlElicitation, registerElicitationHandler, whileAdapterPromptOpen, } from "./elicitation-handler.js";
 import { attachTaskSession } from "./mcp-tasks.js";
@@ -126,11 +127,32 @@ function appendStderrTail(tail, chunk) {
 // Use the SDK's own envelope builder so extension streams match ordinary requests,
 // including capability changes and negotiated protocol versions.
 class AdapterClient extends Client {
+    catalogLogServer;
+    _onnotification(notification, extra) {
+        if (notification.method === "notifications/tools/list_changed" && this.catalogLogServer !== undefined) {
+            logToolCatalog(this.catalogLogServer, this, { outcome: "notification-received" });
+        }
+        super._onnotification(notification, extra);
+    }
     requestMetadata() {
         return this._outboundMetaEnvelope();
     }
 }
 const clientMetadata = new WeakMap();
+const catalogLogIds = new WeakMap();
+export function logToolCatalog(serverName, client, data, source = "tool-catalog") {
+    try {
+        let clientId = catalogLogIds.get(client);
+        if (!clientId) {
+            clientId = randomUUID();
+            catalogLogIds.set(client, clientId);
+        }
+        logCatalogDiagnostic(serverName, source, { clientId, ...data });
+    }
+    catch {
+        // Correlation is optional; preserve SDK behavior if it cannot be generated.
+    }
+}
 const KEEP_ALIVE_REFRESH_TIMEOUT_MS = 5_000;
 const LISTEN_RETRY_DELAY_MS = 5_000;
 const RECENT_RESOURCE_TTL_MS = 10 * 60_000;
@@ -576,16 +598,19 @@ export class McpServerManager {
             if (this.connections.get(name) !== expectedConnection || expectedConnection.status !== "connected") {
                 return "superseded";
             }
+            this.logToolsRefreshFailure(name, expectedConnection.client, "keep-alive-refresh", error);
             if (error instanceof SdkError && error.code === SdkErrorCode.RequestTimeout) {
                 return "refresh-timeout";
             }
             throw error;
         }
         throwIfAborted(ownedSignal);
-        if (this.connections.get(name) !== expectedConnection || expectedConnection.status !== "connected") {
-            return "superseded";
-        }
-        if ((expectedConnection.toolsRevision ?? 0) !== toolsRevision) {
+        const replaced = this.connections.get(name) !== expectedConnection || expectedConnection.status !== "connected";
+        if (replaced || (expectedConnection.toolsRevision ?? 0) !== toolsRevision) {
+            logToolCatalog(name, expectedConnection.client, {
+                trigger: "keep-alive-refresh", outcome: "refresh-discarded", revision: toolsRevision,
+                reason: replaced ? "connection-changed" : "revision-changed",
+            });
             return "superseded";
         }
         if (isDeepStrictEqual(expectedConnection.tools, toolResult.tools) &&
@@ -598,6 +623,7 @@ export class McpServerManager {
         expectedConnection.tools = toolResult.tools;
         expectedConnection.toolListHints = toolResult.hints;
         expectedConnection.toolsRevision = toolsRevision + 1;
+        const hasListener = this.metadataListChangedListener !== undefined;
         try {
             await this.metadataListChangedListener?.(name, "keep-alive-refresh");
             this.pendingMetadataPublications.delete(name);
@@ -610,15 +636,37 @@ export class McpServerManager {
                 expectedConnection.toolListHints = previousToolListHints;
                 expectedConnection.toolsRevision = toolsRevision;
             }
+            logToolCatalog(name, expectedConnection.client, {
+                trigger: "keep-alive-refresh", outcome: "publication-failed", revision: toolsRevision + 1,
+            });
             throw error;
         }
+        logToolCatalog(name, expectedConnection.client, {
+            trigger: "keep-alive-refresh", outcome: "catalog-updated", revision: toolsRevision + 1,
+            previousCount: previousTools.length, toolCount: toolResult.tools.length,
+            publication: hasListener ? "delivered" : "no-listener",
+        });
         return "updated";
     }
     retryPendingMetadataPublication(name, connection) {
         const pendingPublication = this.pendingMetadataPublications.get(name);
         if (pendingPublication?.connection !== connection)
             return;
-        this.metadataListChangedListener?.(name, pendingPublication.reason);
+        const revision = connection.toolsRevision ?? 0;
+        const kind = pendingPublication.reason === "tools-list-changed" ? "tools"
+            : pendingPublication.reason === "prompts-list-changed" ? "prompts"
+                : pendingPublication.reason === "resources-list-changed" ? "resources" : "other";
+        const hasListener = this.metadataListChangedListener !== undefined;
+        try {
+            this.metadataListChangedListener?.(name, pendingPublication.reason);
+        }
+        catch (error) {
+            logToolCatalog(name, connection.client, { trigger: "publication-retry", outcome: "publication-failed", revision, kind });
+            throw error;
+        }
+        logToolCatalog(name, connection.client, {
+            trigger: "publication-retry", outcome: hasListener ? "publication-delivered" : "no-listener", revision, kind,
+        });
         if (this.pendingMetadataPublications.get(name) === pendingPublication) {
             this.pendingMetadataPublications.delete(name);
         }
@@ -788,6 +836,9 @@ export class McpServerManager {
         ]);
         if (this.connections.get(name) !== expectedConnection || expectedConnection.status !== "connected")
             return false;
+        if (toolResult.status === "rejected") {
+            this.logToolsRefreshFailure(name, expectedConnection.client, "listen-recovered", toolResult.reason);
+        }
         const nextTools = toolResult.status === "fulfilled" ? toolResult.value : undefined;
         const nextResources = resources.status === "fulfilled" ? resources.value : undefined;
         const nextPrompts = promptResult.status === "fulfilled" && !promptResult.value.failed ? promptResult.value : undefined;
@@ -806,6 +857,7 @@ export class McpServerManager {
                 expectedConnection.listenCatalogStale = true;
             return confirmed;
         }
+        const previousToolCount = expectedConnection.tools.length;
         if (nextTools !== undefined) {
             expectedConnection.tools = nextTools.tools;
             expectedConnection.toolListHints = nextTools.hints;
@@ -823,8 +875,25 @@ export class McpServerManager {
             delete expectedConnection.listenCatalogStale;
         else
             expectedConnection.listenCatalogStale = true;
-        this.metadataListChangedListener?.(name, "listen-recovered");
+        const hasListener = this.metadataListChangedListener !== undefined;
+        try {
+            this.metadataListChangedListener?.(name, "listen-recovered");
+        }
+        catch (error) {
+            if (nextTools !== undefined)
+                logToolCatalog(name, expectedConnection.client, {
+                    trigger: "listen-recovered", outcome: "publication-failed", revision: expectedConnection.toolsRevision,
+                });
+            throw error;
+        }
         this.pendingMetadataPublications.delete(name);
+        if (nextTools !== undefined) {
+            logToolCatalog(name, expectedConnection.client, {
+                trigger: "listen-recovered", outcome: "catalog-updated", revision: expectedConnection.toolsRevision,
+                previousCount: previousToolCount, toolCount: nextTools.tools.length,
+                publication: hasListener ? "delivered" : "no-listener",
+            });
+        }
         return confirmed;
     }
     async prepareResourceUse(name, uri, expectedConnection) {
@@ -1066,7 +1135,10 @@ export class McpServerManager {
             // Discover tools, resources, and prompts. Resource and prompt listing is
             // optional: only servers advertising the capability are queried.
             const [toolResult, resources, promptResult] = await Promise.all([
-                this.fetchAllTools(client, requestOptions),
+                this.fetchAllTools(client, requestOptions).catch((error) => {
+                    this.logToolsRefreshFailure(name, client, "initial-discovery", error);
+                    throw error;
+                }),
                 this.fetchAllResources(client, requestOptions),
                 this.fetchAllPrompts(client, requestOptions),
             ]);
@@ -1075,6 +1147,7 @@ export class McpServerManager {
             }
             connection.tools = toolResult.tools;
             connection.toolListHints = toolResult.hints;
+            logToolCatalog(name, client, { trigger: "initial-discovery", outcome: "catalog-loaded", toolCount: toolResult.tools.length });
             connection.resources = resources.resources;
             connection.resourceDiscoveryFailed = resources.failed;
             connection.prompts = promptResult.prompts;
@@ -1096,10 +1169,7 @@ export class McpServerManager {
                                     ...this.elicitationConfig,
                                     serverName: name,
                                     approvalClient: client,
-                                    onApprovalConfirmed: async () => {
-                                        const result = await this.fetchAllTools(client);
-                                        this.handleToolsListChanged(name, client, null, result.tools);
-                                    },
+                                    onApprovalConfirmed: () => this.refreshToolsAfterApproval(name, client),
                                     onUrlAccepted: elicitationId => this.rememberUrlElicitation(name, elicitationId),
                                 }, request, signal),
                             }
@@ -1263,8 +1333,7 @@ export class McpServerManager {
     createClient(serverName, definition) {
         const capabilities = this.buildClientCapabilities(definition);
         const versionNegotiation = resolveVersionNegotiation(definition);
-        let client;
-        client = new AdapterClient({ name: `pi-mcp-${serverName}`, version: "1.0.0" }, {
+        const client = new AdapterClient({ name: `pi-mcp-${serverName}`, version: "1.0.0" }, {
             jsonSchemaValidator: createJsonSchemaValidator(),
             ...(versionNegotiation ? { versionNegotiation } : {}),
             ...(Object.keys(capabilities).length > 0 ? { capabilities } : {}),
@@ -1286,6 +1355,7 @@ export class McpServerManager {
                 },
             },
         });
+        client.catalogLogServer = serverName;
         clientMetadata.set(client, () => client.requestMetadata());
         const roots = this.rootsFor(definition);
         if (roots)
@@ -1305,10 +1375,7 @@ export class McpServerManager {
                     level: "info", logger: "elicitation", data: stage,
                 }),
                 onUrlAccepted: elicitationId => this.rememberUrlElicitation(serverName, elicitationId),
-                onApprovalConfirmed: async () => {
-                    const result = await this.fetchAllTools(client);
-                    this.handleToolsListChanged(serverName, client, null, result.tools);
-                },
+                onApprovalConfirmed: () => this.refreshToolsAfterApproval(serverName, client),
             });
             if (this.elicitationConfig.allowUrl) {
                 client.setNotificationHandler("notifications/elicitation/complete", notification => {
@@ -1324,19 +1391,51 @@ export class McpServerManager {
         }
         return client;
     }
-    handleToolsListChanged(serverName, client, error, tools) {
+    async refreshToolsAfterApproval(serverName, client) {
+        const result = await this.fetchAllTools(client).catch((error) => {
+            this.logToolsRefreshFailure(serverName, client, "approval-refresh", error);
+            throw error;
+        });
+        this.handleToolsListChanged(serverName, client, null, result.tools, "approval-refresh");
+    }
+    logToolsRefreshFailure(serverName, client, trigger, error) {
+        const code = error instanceof SdkError ? error.code : undefined;
+        logToolCatalog(serverName, client, {
+            trigger, outcome: trigger === "initial-discovery" ? "discovery-failed" : "refresh-failed",
+            errorCode: (typeof code === "number" && Number.isFinite(code)) || code === SdkErrorCode.RequestTimeout ? code : undefined,
+        });
+    }
+    handleToolsListChanged(serverName, client, error, tools, trigger = "notification-refresh") {
         if (error) {
-            logger.debug(`MCP: tools/list_changed refresh failed for ${serverName}: ${error.message}`);
+            this.logToolsRefreshFailure(serverName, client, trigger, error);
             return;
         }
-        if (!tools)
+        if (!tools) {
+            logToolCatalog(serverName, client, { trigger, outcome: "no-catalog" });
             return;
+        }
         const connection = this.connections.get(serverName);
-        if (!connection || connection.client !== client || connection.status !== "connected")
+        if (!connection || connection.client !== client || connection.status !== "connected") {
+            logToolCatalog(serverName, client, {
+                trigger,
+                outcome: "refresh-discarded",
+                reason: !connection ? "no-current-connection" : connection.client !== client ? "replaced-client" : connection.status,
+            });
             return;
+        }
+        const previousCount = connection.tools.length;
         connection.tools = tools;
         connection.toolsRevision = (connection.toolsRevision ?? 0) + 1;
-        this.publishMetadataChanged(serverName, connection, "tools-list-changed");
+        const hasListener = this.metadataListChangedListener !== undefined;
+        const published = this.publishMetadataChanged(serverName, connection, "tools-list-changed");
+        logToolCatalog(serverName, client, {
+            trigger,
+            outcome: "catalog-updated",
+            revision: connection.toolsRevision,
+            previousCount,
+            toolCount: tools.length,
+            publication: !hasListener ? "no-listener" : published ? "delivered" : "deferred",
+        });
     }
     handlePromptsListChanged(serverName, client, error, prompts) {
         if (error) {

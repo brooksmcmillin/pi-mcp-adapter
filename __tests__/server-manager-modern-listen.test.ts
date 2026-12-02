@@ -2,6 +2,7 @@ import { fileURLToPath } from "node:url";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate as waitForImmediate } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { updateMetadataCache, updateServerMetadata } from "../init.ts";
 import { executeCall } from "../proxy-modes.ts";
@@ -76,6 +77,7 @@ describe("McpServerManager modern subscriptions/listen", () => {
 
       await control(connection, "mutate");
       await waitFor(() => reasons.length === 3);
+      await waitForImmediate();
 
       expect(connection.tools.map(tool => tool.name)).toContain("updated_tool");
       expect(connection.prompts.map(prompt => prompt.name)).toEqual(["updated_prompt"]);
@@ -87,6 +89,22 @@ describe("McpServerManager modern subscriptions/listen", () => {
         "prompts-list-changed",
         "resources-list-changed",
       ]));
+
+      const catalogEvents = readFileSync(join(agentDir, "mcp.log"), "utf8").split("\n")
+        .filter(line => /^\S+Z adapter \[modern\] info tool-catalog: /.test(line))
+        .map(line => JSON.parse(line.split("tool-catalog: ")[1]!));
+      expect(catalogEvents[0]).toMatchObject({
+        pid: process.pid, clientId: expect.any(String), trigger: "initial-discovery",
+        outcome: "catalog-loaded", toolCount: expect.any(Number),
+      });
+      const clientId = catalogEvents[0]?.clientId;
+      expect(catalogEvents.filter(event => event.outcome === "routing-metadata-updated")).toContainEqual({
+        pid: process.pid, clientId, outcome: "routing-metadata-updated", revision: 1,
+      });
+      expect(catalogEvents.slice(1).filter(event => event.outcome !== "routing-metadata-updated")).toEqual([
+        { pid: process.pid, clientId, outcome: "notification-received" },
+        expect.objectContaining({ pid: process.pid, clientId, outcome: "catalog-updated", publication: "delivered" }),
+      ]);
 
       const cache = JSON.parse(readFileSync(join(agentDir, "mcp-cache.json"), "utf8"));
       expect(cache.servers.modern.tools.map((tool: { name: string }) => tool.name)).toContain("updated_tool");
@@ -123,7 +141,10 @@ describe("McpServerManager modern subscriptions/listen", () => {
     expect(report(await control(connection, "report")).listenCount).toBe(2);
   }, 5_000);
 
-  it("reconciles catalog changes missed while the listen was dropped", async () => {
+  it("reconciles catalog changes missed while the listen was dropped", async ({ onTestFinished }) => {
+    const agentDir = mkdtempSync(join(tmpdir(), "pi-mcp-listen-recovery-"));
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    onTestFinished(() => rmSync(agentDir, { recursive: true, force: true }));
     const manager = new McpServerManager();
     managers.push(manager);
     manager.setDefaultRequestTimeoutMs(1_000);
@@ -156,6 +177,15 @@ describe("McpServerManager modern subscriptions/listen", () => {
     expect(connection.resources.map(resource => resource.uri)).toEqual(["ui://fixture/updated"]);
     expect(state.toolMetadata.get("modern").map((tool: { originalName: string }) => tool.originalName)).toContain("updated_tool");
     expect(reasons).toContain("listen-recovered");
+    await waitForImmediate();
+    const catalogEvents = readFileSync(join(agentDir, "mcp.log"), "utf8").split("\n")
+      .filter(line => /^\S+Z adapter \[modern\] info tool-catalog: /.test(line))
+      .map(line => JSON.parse(line.split("tool-catalog: ")[1]!));
+    const clientId = catalogEvents.find(event => event.trigger === "initial-discovery")?.clientId;
+    expect(clientId).toEqual(expect.any(String));
+    expect(catalogEvents).toContainEqual(expect.objectContaining({
+      clientId, trigger: "listen-recovered", outcome: "catalog-updated", publication: "delivered",
+    }));
   }, 5_000);
 
   it("keeps the recovered listen active when optional catalog confirmation fails", async () => {

@@ -1536,6 +1536,7 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
       nextState.deliversToScript = deliversToScript;
       nextState.calledByModel = (toolCallId) => toolCallId !== undefined && !calledByAnotherTool(toolCallId);
       nextState.proxyToolAvailable = () => proxyToolRegistered && (getActiveToolsIfReady()?.includes("mcp") ?? true);
+      nextState.isPiToolActive = name => getActiveToolsIfReady()?.includes(name);
       nextState.listScriptTools = gatewayScriptTools;
       finalizationGuard = guard;
       finalizationRegistrations = registeredDuringFinalization;

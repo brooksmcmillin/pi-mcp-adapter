@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 vi.mock("../server-manager.ts", () => ({
+  logToolCatalog: vi.fn(),
   McpServerManager: vi.fn().mockImplementation(function (this: any) {
     this.setDefaultRequestTimeoutMs = vi.fn();
     this.setAuthStorageOptions = vi.fn();

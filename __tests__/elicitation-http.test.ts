@@ -4,7 +4,7 @@ import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { McpServerManager } from "../server-manager.ts";
 
 const logs = vi.hoisted(() => ({ append: vi.fn() }));
-vi.mock("../server-log.ts", () => ({ appendServerLogMessage: logs.append }));
+vi.mock("../server-log.ts", () => ({ appendServerLogMessage: logs.append, logCatalogDiagnostic: vi.fn() }));
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
