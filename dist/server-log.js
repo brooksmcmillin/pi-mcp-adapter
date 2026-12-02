@@ -1,18 +1,36 @@
 import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { logger } from "./logger.js";
+import { getAgentPath } from "./agent-dir.js";
+import { redactTraceText } from "./mcp-trace.js";
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
+/** Adapter stages contain only identifiers, counters, and fixed outcomes, never MCP payloads. */
+export function logCatalogDiagnostic(server, source, data) {
+    try {
+        appendLogLine(getAgentPath("mcp.log"), redactTraceText(server), {
+            level: "info",
+            logger: source,
+            data: { pid: process.pid, ...data },
+        }, "adapter ");
+    }
+    catch {
+        // Diagnostics must not interrupt notification dispatch, refreshes or routing.
+    }
+}
 /**
  * Appends a server's `notifications/message` to `path` (`<agent dir>/mcp.log`), in the line format
  * Pi's built-in MCP uses. Several Pi processes share the file, so each message is one synchronous append.
  */
 export function appendServerLogMessage(path, serverName, params) {
+    appendLogLine(path, serverName, params, "");
+}
+function appendLogLine(path, serverName, params, provenance) {
     // Servers control logger and data; neither may start a line that looks like another server's entry.
     // A checked-out project config is another writer's input, so the name gets the same treatment.
-    const server = serverName.replace(/\p{Cc}/gu, " ");
-    const source = params.logger ? ` ${params.logger.replace(/\p{Cc}/gu, " ")}:` : "";
-    const text = (typeof params.data === "string" ? params.data : JSON.stringify(params.data)).replace(/\r\n|\r|\n/g, "\n    ");
-    const line = `${new Date().toISOString()} [${server}] ${params.level}${source} ${text}\n`;
+    const server = serverName.replace(/[\p{Cc}\u2028\u2029]/gu, " ");
+    const source = params.logger ? ` ${params.logger.replace(/[\p{Cc}\u2028\u2029]/gu, " ")}:` : "";
+    const text = (typeof params.data === "string" ? params.data : JSON.stringify(params.data)).replace(/\r\n|[\r\n\v\f\u001c-\u001e\u0085\u2028\u2029]/g, "\n    ");
+    const line = `${new Date().toISOString()} ${provenance}[${server}] ${params.level}${source} ${text}\n`;
     try {
         mkdirSync(dirname(path), { recursive: true });
         if ((statSync(path, { throwIfNoEntry: false })?.size ?? 0) > MAX_LOG_BYTES)

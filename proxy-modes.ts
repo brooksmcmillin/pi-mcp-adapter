@@ -1,5 +1,6 @@
 import type { AgentToolResult, ToolInfo } from "@earendil-works/pi-coding-agent";
 import { UrlElicitationRequiredError, type Client, type JsonSchemaType, type JsonSchemaValidator, type Progress, type RequestOptions } from "@modelcontextprotocol/client";
+import { createHmac, randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import type { McpExtensionState } from "./state.ts";
 import type { ToolMetadata } from "./types.ts";
@@ -33,6 +34,8 @@ import { createJsonSchemaValidator } from "./json-schema-validator.ts";
 import { describeProjectServerBlock, disabledServerReason } from "./project-server-trust.ts";
 import { findScriptTool } from "./script-tool-surface.ts";
 import { extractionServers } from "./extraction-settings.ts";
+import { logCatalogDiagnostic } from "./server-log.ts";
+import { logToolCatalog } from "./server-manager.ts";
 
 // index.ts reaches extraction through this lazily loaded module, so startup does not load it.
 export { applyExtraction, parseExtractFields } from "./extraction.ts";
@@ -1469,6 +1472,33 @@ export function unscopedCallReachesServer(state: McpExtensionState, toolName: st
   return matches.length === 1 && matches[0]!.server === serverName;
 }
 
+let routeLogKey: Buffer | undefined;
+
+function logRouteMiss(state: McpExtensionState, server: string | undefined, toolName: string, data: Record<string, unknown>): void {
+  try {
+    routeLogKey ??= randomBytes(32);
+    const toolRef = createHmac("sha256", routeLogKey).update(toolName).digest("hex").slice(0, 16);
+    if (server === undefined) {
+      const enabled = Object.entries(state.config.mcpServers).filter(([, definition]) => !isServerDisabled(definition));
+      if (enabled.length === 1 && state.manager.getConnection(enabled[0]![0])?.status === "connected") {
+        server = enabled[0]![0];
+      }
+    }
+    const connection = server === undefined ? undefined : state.manager.getConnection(server);
+    if (server !== undefined && connection?.status === "connected") {
+      const resolvedServer = server;
+      const definition = state.config.mcpServers[resolvedServer];
+      const prefix = resolveToolPrefix(definition ?? connection.definition, state.config.settings?.toolPrefix ?? "server");
+      const liveCatalogMatch = connection.tools.some(tool => getToolNameCandidates(tool.name, resolvedServer, prefix).has(toolName));
+      logToolCatalog(resolvedServer, connection.client, { ...data, toolRef, revision: connection.toolsRevision ?? 0, liveCatalogMatch }, "tool-routing");
+    } else {
+      logCatalogDiagnostic(server ?? "adapter", "tool-routing", { ...data, toolRef, liveCatalogMatch: "unknown" });
+    }
+  } catch {
+    // Logging never changes routing outcomes.
+  }
+}
+
 export async function executeCall(
   state: McpExtensionState,
   toolName: string,
@@ -1587,6 +1617,7 @@ export async function executeCall(
               if (!toolMeta) {
                 const suggestions = rankSuggestions(state, toolName, 5, serverName);
                 const suggestionText = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}` : "";
+                logRouteMiss(state, serverName, toolName, { outcome: "mcp-catalog-miss", stage: "auth-reconnect" });
                 return {
                   content: [{ type: "text" as const, text: `Tool "${toolName}" not found on "${serverName}" after reconnect.${suggestionText}` }],
                   details: { mode: "call", error: "tool_not_found_after_reconnect", server: serverName, requestedTool: toolName, suggestions },
@@ -1684,6 +1715,16 @@ export async function executeCall(
       ? undefined
       : getPiTools?.().find((tool) => tool.name === toolName && tool.name !== "mcp");
     if (nativeTool) {
+      let piActive: boolean | "unknown" = "unknown";
+      try {
+        piActive = state.isPiToolActive?.(nativeTool.name) ?? "unknown";
+      } catch {
+        // Diagnostic host introspection must not change the routing result.
+      }
+      logRouteMiss(state, serverName ?? prefixMatchedServer, toolName, {
+        outcome: "mcp-catalog-miss-pi-fallback",
+        piActive,
+      });
       return {
         content: [{ type: "text" as const, text: `"${toolName}" is a native Pi tool. Call ${toolName} directly instead of using mcp({ tool: "${toolName}" }).` }],
         details: { mode: "call", error: "native_tool", requestedTool: toolName },
@@ -1692,6 +1733,11 @@ export async function executeCall(
 
     const hintServer = serverName ?? prefixMatchedServer;
     const available = hintServer ? getToolNames(state, hintServer) : [];
+    logRouteMiss(state, hintServer, toolName, {
+      outcome: "mcp-catalog-miss",
+      serverScoped: serverOverride !== undefined,
+      catalogCount: hintServer ? available.length : undefined,
+    });
     let msg = `Tool "${toolName}" not found.`;
     if (available.length > 0) {
       msg += ` Server "${hintServer}" has: ${available.join(", ")}`;
@@ -1810,6 +1856,7 @@ export async function executeCall(
           : `Server "${serverName}" has no tools.`;
         const suggestions = rankSuggestions(state, toolName, 5, serverName);
         const suggestionText = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}` : "";
+        logRouteMiss(state, serverName, toolName, { outcome: "mcp-catalog-miss", stage: "call-reconnect" });
         return {
           content: [{ type: "text" as const, text: `Tool "${toolName}" not found on "${serverName}" after reconnect. ${hint}${suggestionText}` }],
           details: { mode: "call", error: "tool_not_found_after_reconnect", server: serverName, requestedTool: toolName, suggestions },

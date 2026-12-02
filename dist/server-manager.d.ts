@@ -7,6 +7,7 @@ import { type ServerElicitationConfig } from "./elicitation-handler.ts";
 import { type RawRequestChannel } from "./mcp-tasks.ts";
 import type { TaskEnabledSession } from "@modelcontextprotocol/ext-tasks/client";
 export declare function isUnauthorizedHttpError(error: unknown): boolean;
+export declare function logToolCatalog(serverName: string, client: Client, data: Record<string, unknown>, source?: "tool-catalog" | "tool-routing"): void;
 export interface ServerConnection {
     client: Client;
     transport: Transport;
@@ -160,6 +161,8 @@ export declare class McpServerManager {
     /** The session directory as the server's only root, unless there is no session cwd or the server opted out. */
     private rootsFor;
     private createClient;
+    private refreshToolsAfterApproval;
+    private logToolsRefreshFailure;
     private handleToolsListChanged;
     private handlePromptsListChanged;
     private handleResourcesListChanged;

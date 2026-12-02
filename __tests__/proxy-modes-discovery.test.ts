@@ -4,6 +4,12 @@ import type { McpExtensionState } from "../state.ts";
 import { buildToolMetadata } from "../tool-metadata.ts";
 import type { ServerEntry } from "../types.ts";
 
+const logCatalogDiagnostic = vi.hoisted(() => vi.fn());
+vi.mock("../server-log.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../server-log.ts")>()),
+  logCatalogDiagnostic,
+}));
+
 function createState(): McpExtensionState {
   return {
     config: {
@@ -979,11 +985,16 @@ describe("proxy discovery", () => {
     });
   });
 
-  it("tells callers to invoke native Pi tools directly", async () => {
+  it.each([false, "unknown"] as const)("reports Pi activation as %s without changing the MCP fallback", async piActive => {
+    const state = createState();
+    state.isPiToolActive = () => {
+      if (piActive === "unknown") throw new Error("activation state unavailable");
+      return piActive;
+    };
     const result = await executeCall(
-      createState(),
+      state,
       "read",
-      undefined,
+      { privateArgument: "never logged" },
       undefined,
       () => [{ name: "read", description: "Read a file" } as any],
     );
@@ -992,6 +1003,44 @@ describe("proxy discovery", () => {
       '"read" is a native Pi tool. Call read directly instead of using mcp({ tool: "read" }).',
     );
     expect(result.details).toMatchObject({ error: "native_tool", requestedTool: "read" });
+    expect(logCatalogDiagnostic).toHaveBeenLastCalledWith("adapter", "tool-routing", {
+      outcome: "mcp-catalog-miss-pi-fallback", piActive, toolRef: expect.stringMatching(/^[0-9a-f]{16}$/),
+      liveCatalogMatch: "unknown",
+    });
+  });
+
+  it.each([false, true])("attributes a bare-name Pi fallback to the sole connected catalog (match=%s)", async liveCatalogMatch => {
+    const state = createState();
+    const connection = {
+      status: "connected", client: {}, tools: [{ name: liveCatalogMatch ? "read" : "other" }],
+    } as unknown as ReturnType<typeof state.manager.getConnection>;
+    vi.spyOn(state.manager, "getConnection").mockReturnValue(connection);
+    const result = await executeCall(state, "read", undefined, undefined, () => [{ name: "read" } as any]);
+    expect(result.details).toMatchObject({ error: "native_tool" });
+    expect(logCatalogDiagnostic).toHaveBeenLastCalledWith("demo", "tool-routing", {
+      clientId: expect.any(String), outcome: "mcp-catalog-miss-pi-fallback", piActive: "unknown",
+      toolRef: expect.stringMatching(/^[0-9a-f]{16}$/), revision: 0, liveCatalogMatch,
+    });
+  });
+
+  it.each([false, true])("logs a reconnect miss with live catalog match=%s without logging call inputs", async liveCatalogMatch => {
+    const state = createState();
+    state.config.mcpServers.demo = { command: "demo", excludeTools: ["search"] };
+    const connection = {
+      status: "connected", client: {}, toolsRevision: 7,
+      tools: [{ name: liveCatalogMatch ? "search" : "other", inputSchema: { type: "object" } }],
+      resources: [], prompts: [],
+    } as unknown as ReturnType<typeof state.manager.getConnection>;
+    vi.spyOn(state.manager, "getConnection").mockReturnValueOnce(undefined).mockReturnValue(connection);
+    state.manager.connect = vi.fn().mockResolvedValue(connection);
+
+    const result = await executeCall(state, "demo_search", { privateArgument: "not logged" }, "demo");
+
+    expect(result.details).toMatchObject({ error: "tool_not_found_after_reconnect" });
+    expect(logCatalogDiagnostic).toHaveBeenLastCalledWith("demo", "tool-routing", {
+      outcome: "mcp-catalog-miss", stage: "call-reconnect", clientId: expect.any(String), revision: 7,
+      toolRef: expect.stringMatching(/^[0-9a-f]{16}$/), liveCatalogMatch,
+    });
   });
 
   function connectedState(callTool: ReturnType<typeof vi.fn>): McpExtensionState {

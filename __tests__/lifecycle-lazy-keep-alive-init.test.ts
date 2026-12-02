@@ -14,6 +14,11 @@ const mocks = vi.hoisted(() => ({
   saveMetadataCache: vi.fn((cache: { version: 1; servers: Record<string, unknown> }) => { mocks.cache = cache; }),
 }));
 
+const logCatalogDiagnostic = vi.hoisted(() => vi.fn());
+vi.mock("../server-log.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../server-log.ts")>()), logCatalogDiagnostic,
+}));
+
 vi.mock("../config.ts", async (importOriginal) => ({
   ...await importOriginal<typeof import("../config.ts")>(),
   loadMcpConfig: vi.fn(() => mocks.config),
@@ -194,18 +199,34 @@ describe("lazy-keep-alive initializeMcp integration", () => {
       })),
       getAllConnections: vi.fn(() => new Map()),
     };
-    const { initializeMcp } = await import("../init.ts");
+    const startupCache = mocks.cache;
+    const { initializeMcp, loadAddedServerMetadata } = await import("../init.ts");
 
-    await initializeMcp({ getFlag: vi.fn(() => undefined) } as any, {
+    const state = await initializeMcp({ getFlag: vi.fn(() => undefined) } as any, {
       cwd: tempDir,
       hasUI: false,
       mode: "headless",
     } as any);
 
+    await new Promise<void>(resolve => setImmediate(resolve));
     const knownMetadata = mocks.buildToolMetadata.mock.calls[0]?.[6] as Map<string, { originalName: string }[]>;
     expect(knownMetadata.get("my-server")?.map(tool => tool.originalName)).toEqual(["do_thing"]);
     expect(knownMetadata.has("my_server")).toBe(false);
+    expect(mocks.manager.connect.mock.calls.map(call => call[0])).not.toContain("my_server");
+    expect(logCatalogDiagnostic).toHaveBeenCalledWith("my_server", "tool-catalog", {
+      outcome: "routing-metadata-updated", source: "cache",
+    });
     expect(mocks.buildToolMetadata.mock.calls[0]?.[7]).toBe(true);
+
+    logCatalogDiagnostic.mockClear();
+    mocks.cache = startupCache;
+    await loadAddedServerMetadata(state, "my_server");
+    expect(logCatalogDiagnostic).not.toHaveBeenCalled();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(mocks.manager.connect.mock.calls.map(call => call[0])).not.toContain("my_server");
+    expect(logCatalogDiagnostic).toHaveBeenCalledWith("my_server", "tool-catalog", {
+      outcome: "routing-metadata-updated", source: "cache",
+    });
   });
 
   it("does not index cached candidates when filtered metadata is invalid", async () => {
