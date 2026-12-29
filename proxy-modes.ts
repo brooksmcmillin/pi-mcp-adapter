@@ -18,6 +18,7 @@ import { maybeStartUiSession, summarizeUiSessionResult, type UiSessionRuntime } 
 import { formatAuthRequiredMessage, formatMcpStatus, normalizeToolArguments, resolveServerUrl, supportsOAuth, truncateAtWord, withToolCallIdMeta } from "./utils.ts";
 import { authenticate, completeAuthFromInput, getAuthStatus, startAuth } from "./mcp-auth-flow.ts";
 import { SessionRecoveryAuthRequiredError, withSessionRecovery } from "./session-recovery.ts";
+import { refreshApprovedGrant } from "./permission-approval.ts";
 import { callToolOn, type StartedTask } from "./mcp-tasks.ts";
 import { backgroundTaskHandle } from "./task-jobs.ts";
 import { callToolAnsweringExecutorPauses, isExecutorConnection } from "./executor-pauses.ts";
@@ -1592,9 +1593,20 @@ export async function executeCall(
   }
 
   if (serverName && !toolMeta) {
+    const existing = serverOverride ? state.manager.getConnection(serverName) : undefined;
     const connected = await lazyConnect(state, serverName, ownedSignal);
     if (connected) {
-      const match = getCandidateToolMatch(state.toolMetadata.get(serverName), toolName, serverName, state);
+      let match = getCandidateToolMatch(state.toolMetadata.get(serverName), toolName, serverName, state);
+      // A new connection already listed its tools. Only repair an existing scoped miss.
+      if (!match && existing?.status === "connected") {
+        try {
+          await state.manager.refreshTools(serverName, existing, ownedSignal);
+        } catch {
+          throwIfAborted(ownedSignal);
+        }
+        throwIfAborted(ownedSignal);
+        match = getCandidateToolMatch(state.toolMetadata.get(serverName), toolName, serverName, state);
+      }
       if (match === "ambiguous") return ambiguousServerToolResult("call", toolName, serverName);
       toolMeta = match;
     } else {
@@ -1742,6 +1754,11 @@ export async function executeCall(
       catalogCount: hintServer ? available.length : undefined,
     });
     let msg = `Tool "${toolName}" not found.`;
+    if (serverOverride) {
+      msg += state.proxyToolAvailable?.() === false
+        ? ` If recently granted, ask the user to run /mcp-adapter reconnect ${serverOverride}.`
+        : ` If recently granted, run mcp({ connect: ${JSON.stringify(serverOverride)} }) once and recheck discovery before asking the user.`;
+    }
     if (available.length > 0) {
       msg += ` Server "${hintServer}" has: ${available.join(", ")}`;
       const appToolsLine = executorAppToolsLine(state, hintServer!);
@@ -2087,6 +2104,9 @@ export async function executeCall(
       backgrounded = true;
       const handle = backgroundTaskHandle(serverName, toolMeta.originalName, taskId, state.proxyToolAvailable?.() === true);
       return { content: handle.content, details: { mode: "call", ...callIdentity, task: handle.task } };
+    }
+    if (callParams.name === "permission_request.status") {
+      await refreshApprovedGrant(state.manager, serverName, callParams.arguments, callResult, ownedSignal);
     }
     const result = toolMeta.executorPath !== undefined ? unwrapExecutorCallResult(toolMeta.executorPath, callResult) : callResult;
     const executorMatches = toolMeta.executorPath !== undefined ? executorUnknownToolMatches(toolMeta.executorPath, callResult) : undefined;

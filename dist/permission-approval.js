@@ -1,6 +1,26 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { abortable, throwIfAborted } from "./abort.js";
 import { combineAbortSignals } from "./runtime-owner.js";
+// Status reads outside the native phone waiter include task-continuation polls.
+// Keep discovery outside session recovery: a failed refresh must never replay a call.
+export async function refreshApprovedGrant(manager, server, args, result, signal) {
+    if (!record(args) || typeof args.request_id !== "string" || !args.request_id || !record(result) || result.isError)
+        return;
+    const grant = result.structuredContent;
+    if (!record(grant) || grant.request_id !== args.request_id || grant.status !== "approved"
+        || !Number.isSafeInteger(grant.grant_id) || Number(grant.grant_id) <= 0)
+        return;
+    const connection = manager.getConnection(server);
+    if (connection?.status !== "connected")
+        return;
+    try {
+        await manager.refreshTools(server, connection, signal);
+    }
+    catch {
+        // The manager logs discovery failures. Preserve the broker's actual decision.
+        throwIfAborted(signal);
+    }
+}
 export function validateApprovalPreference(value) {
     if (value !== "totp" && value !== "push" && value !== "ask") {
         throw new Error("settings.approvalPreference must be totp, push, or ask");

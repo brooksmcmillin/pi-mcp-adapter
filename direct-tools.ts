@@ -15,6 +15,7 @@ import { authenticate } from "./mcp-auth-flow.ts";
 import { formatAuthRequiredMessage, normalizeToolArguments, resolveServerUrl, supportsOAuth, withToolCallIdMeta } from "./utils.ts";
 import { SessionRecoveryAuthRequiredError, withSessionRecovery } from "./session-recovery.ts";
 import { combineAbortSignals, isAbortError } from "./runtime-owner.ts";
+import { refreshApprovedGrant } from "./permission-approval.ts";
 import { callToolOn, type StartedTask } from "./mcp-tasks.ts";
 import { backgroundTaskHandle } from "./task-jobs.ts";
 import { callToolAnsweringExecutorPauses, isExecutorConnection } from "./executor-pauses.ts";
@@ -370,6 +371,9 @@ export function createDirectToolExecutor(
         backgrounded = true;
         const handle = backgroundTaskHandle(spec.serverName, spec.originalName, taskId, state.proxyToolAvailable?.() === true);
         return { content: handle.content, details: { server: spec.serverName, tool: spec.originalName, task: handle.task } };
+      }
+      if (callParams.name === "permission_request.status") {
+        await refreshApprovedGrant(state.manager, spec.serverName, callParams.arguments, callResult, ownedSignal);
       }
       const result = spec.executorPath !== undefined ? unwrapExecutorCallResult(spec.executorPath, callResult) : callResult;
       const executorMatches = spec.executorPath !== undefined ? executorUnknownToolMatches(spec.executorPath, callResult) : undefined;

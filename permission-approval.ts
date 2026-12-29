@@ -4,6 +4,27 @@ import type { ElicitationHandlerOptions, ElicitationUIContext } from "./elicitat
 import { abortable, throwIfAborted } from "./abort.ts";
 import { combineAbortSignals } from "./runtime-owner.ts";
 
+import type { McpServerManager } from "./server-manager.ts";
+
+// Status reads outside the native phone waiter include task-continuation polls.
+// Keep discovery outside session recovery: a failed refresh must never replay a call.
+export async function refreshApprovedGrant(
+  manager: McpServerManager, server: string, args: unknown, result: unknown, signal?: AbortSignal,
+): Promise<void> {
+  if (!record(args) || typeof args.request_id !== "string" || !args.request_id || !record(result) || result.isError) return;
+  const grant = result.structuredContent;
+  if (!record(grant) || grant.request_id !== args.request_id || grant.status !== "approved"
+    || !Number.isSafeInteger(grant.grant_id) || Number(grant.grant_id) <= 0) return;
+  const connection = manager.getConnection(server);
+  if (connection?.status !== "connected") return;
+  try {
+    await manager.refreshTools(server, connection, signal);
+  } catch {
+    // The manager logs discovery failures. Preserve the broker's actual decision.
+    throwIfAborted(signal);
+  }
+}
+
 export type ApprovalPreference = "totp" | "push" | "ask";
 export type ApprovalMethod = "totp" | "passkey";
 
