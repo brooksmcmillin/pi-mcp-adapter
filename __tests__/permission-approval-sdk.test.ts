@@ -17,8 +17,9 @@ it.each(["approved", "denied"])("real SDK preserves request metadata and %s outc
   expect(connection.tools.map(t => t.name)).toContain("always_second_page");
   const result = await connection.client.callTool({ name: "permission_request.create", arguments: {} });
   expect(result.structuredContent).toEqual({ request_id: "bound-request", status: outcome, grant_id: outcome === "approved" ? 7 : null });
-  const text = result.content.find(item => item.type === "text");
-  expect(text && JSON.parse(text.text).creates).toBe(1);
+  const probe = await connection.client.callTool({ name: "permission_request.status", arguments: { request_id: "bound-request" } });
+  const text = probe.content.find(item => item.type === "text");
+  expect(text && JSON.parse(text.text)).toMatchObject({ creates: 1, privilegedAttempts: 0 });
   expect(connection.tools.some(t => t.name === "privileged")).toBe(outcome === "approved");
   expect(connection.tools.map(t => t.name)).toContain("always_second_page");
   expect(ui.select).toHaveBeenCalledWith(expect.stringContaining("Waiting for iPhone approval"), ["Cancel"], expect.anything());

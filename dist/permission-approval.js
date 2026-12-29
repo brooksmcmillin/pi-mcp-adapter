@@ -32,8 +32,12 @@ export function permissionRequest(params) {
         return undefined;
     if (!record(raw) || typeof raw.request_id !== "string" || !raw.request_id
         || typeof raw.deadline !== "number" || !Number.isFinite(raw.deadline)
-        || !Array.isArray(raw.methods) || raw.methods.length === 0
-        || raw.methods.some(method => method !== "totp" && method !== "passkey")) {
+        || !Array.isArray(raw.methods) || raw.methods.length === 0) {
+        throw new Error("Invalid request-bound approval metadata; nothing approved");
+    }
+    // Native iPhone and web passkey approval both wait for the broker's decision.
+    const methods = raw.methods.map(method => method === "iphone" ? "passkey" : method);
+    if (methods.some(method => method !== "totp" && method !== "passkey")) {
         throw new Error("Invalid request-bound approval metadata; nothing approved");
     }
     let approval_url;
@@ -44,7 +48,7 @@ export function permissionRequest(params) {
         }
         approval_url = url.href;
     }
-    return { request_id: raw.request_id, deadline: raw.deadline, methods: raw.methods, ...(approval_url ? { approval_url } : {}) };
+    return { request_id: raw.request_id, deadline: raw.deadline, methods: [...new Set(methods)], nativePush: raw.methods.includes("iphone"), ...(approval_url ? { approval_url } : {}) };
 }
 export async function handlePermissionApproval(options, params, request, form, signal) {
     if (!options.approvalClient)
@@ -131,7 +135,9 @@ export async function handlePermissionApproval(options, params, request, form, s
         throwIfAborted(waitSignal);
         if (request.deadline * 1000 <= Date.now())
             throw new Error("Broker approval deadline expired");
-        const method = await selectApprovalMethod(options.ui, request.methods, options.approvalPreference, waitSignal);
+        // Native notifications are already dispatched. Don't strand an approval behind a TOTP form.
+        const preference = options.approvalPreference ?? (request.nativePush ? "push" : "totp");
+        const method = await selectApprovalMethod(options.ui, request.methods, preference, waitSignal);
         if (!method)
             return { action: "cancel" };
         return method === "passkey" ? await waitForPhone()

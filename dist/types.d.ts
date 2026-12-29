@@ -499,7 +499,7 @@ export interface McpSettings {
     sampling?: boolean;
     samplingAutoApprove?: boolean;
     elicitation?: boolean;
-    /** Convenience preference for request-bound approvals, never broker policy. Default: totp. */
+    /** Convenience preference, never broker policy. Defaults to native iPhone push when offered, otherwise TOTP. */
     approvalPreference?: "totp" | "push" | "ask";
     /**
      * Guard oversized MCP tool/resource output before it is returned to the model.
