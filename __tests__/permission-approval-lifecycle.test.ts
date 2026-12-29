@@ -52,6 +52,21 @@ describe("request-bound permission approval", () => {
     expect(opts.onApprovalConfirmed).not.toHaveBeenCalled();
   });
 
+  it("waits on the same native iPhone request without requiring a web URL", async () => {
+    const opts = options();
+    delete opts.approvalPreference;
+    const native = request(["iphone", "totp"]);
+    const meta = native.params._meta![PERMISSION_REQUEST_META] as Record<string, unknown>;
+    delete meta.approval_url;
+    const call = vi.mocked(opts.approvalClient!.callTool);
+    call.mockResolvedValueOnce(envelope(pending)).mockResolvedValueOnce(envelope(approved));
+    expect(await handleElicitationRequest(opts, native)).toEqual({ action: "accept", content: {} });
+    const status = { name: "permission_request.status", arguments: { request_id: "request-1" } };
+    expect(call.mock.calls.map(([tool]) => tool)).toEqual([status, status]);
+    expect(opts.ui.select.mock.calls[0][1]).toEqual(["Use TOTP", "Cancel"]);
+    expect(opts.onApprovalConfirmed).toHaveBeenCalledTimes(1);
+  });
+
   it("only authoritative matching approval accepts and refreshes tools, once", async () => {
     const opts = options();
     vi.mocked(opts.approvalClient!.callTool).mockResolvedValue(envelope(approved));
@@ -85,7 +100,7 @@ describe("request-bound permission approval", () => {
     opts.approvalPreference = "totp";
     opts.ui.select.mockResolvedValueOnce("Use Push");
     vi.mocked(opts.approvalClient!.callTool).mockResolvedValue(envelope(approved));
-    expect(await handleElicitationRequest(opts, request())).toEqual({ action: "accept", content: {} });
+    expect(await handleElicitationRequest(opts, request(["iphone", "totp"]))).toEqual({ action: "accept", content: {} });
     expect(opts.ui.select.mock.calls[0][1]).toContain("Use Push");
     expect(opts.ui.input).not.toHaveBeenCalled();
   });

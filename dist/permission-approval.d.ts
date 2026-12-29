@@ -9,6 +9,7 @@ interface PermissionRequest {
     request_id: string;
     deadline: number;
     methods: ApprovalMethod[];
+    nativePush: boolean;
     approval_url?: string;
 }
 export declare function permissionRequest(params: ElicitRequestFormParams): PermissionRequest | undefined;
