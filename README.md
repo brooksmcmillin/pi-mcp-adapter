@@ -173,6 +173,7 @@ On Pi 0.99 and later, servers you already signed in to with Pi's built-in MCP ca
 - One `mcp` tool in context (~200 tokens) instead of hundreds
 - Servers are lazy by default — they connect on first tool call, not at startup
 - Tool metadata is cached to disk so search/list/describe work without live connections
+- A matching approved `permission_request.status` result returned inline to a direct or proxy tool call refreshes that server’s tools without replaying the call. If a call names a connected server and a missing tool, the adapter checks discovery once before dispatch. If a recent grant is still missing, use `mcp({ connect: "server-name" })` and recheck discovery.
 - Idle servers disconnect after 10 minutes (configurable), reconnect automatically on next use
 - npx-based servers resolve to direct binary paths, skipping the ~143 MB npm parent process
 - MCP server validates arguments, not the adapter

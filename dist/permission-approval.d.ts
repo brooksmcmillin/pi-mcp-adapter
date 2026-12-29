@@ -1,5 +1,7 @@
 import type { ElicitRequestFormParams, ElicitResult } from "@modelcontextprotocol/client";
 import type { ElicitationHandlerOptions, ElicitationUIContext } from "./elicitation-handler.ts";
+import type { McpServerManager } from "./server-manager.ts";
+export declare function refreshApprovedGrant(manager: McpServerManager, server: string, args: unknown, result: unknown, signal?: AbortSignal): Promise<void>;
 export type ApprovalPreference = "totp" | "push" | "ask";
 export type ApprovalMethod = "totp" | "passkey";
 export declare function validateApprovalPreference(value: unknown): asserts value is ApprovalPreference;
