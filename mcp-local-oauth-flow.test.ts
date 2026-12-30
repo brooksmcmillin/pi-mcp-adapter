@@ -6,6 +6,10 @@ import { after, before, describe, it } from "node:test"
 import {
   authenticate,
   completeAuth,
+  completeAuthFromInput,
+  createOAuthRuntime,
+  getValidToken,
+  hasPendingAuth,
   initializeOAuth,
   shutdownOAuth,
   startAuth,
@@ -19,6 +23,7 @@ import {
   updateTokens,
 } from "./mcp-auth.ts"
 import { waitForCallback } from "./mcp-callback-server.ts"
+import { McpOAuthProvider } from "./mcp-oauth-provider.ts"
 
 describe("local OAuth authorization-code flow", () => {
   const serverName = "local-oauth-integration"
@@ -28,10 +33,19 @@ describe("local OAuth authorization-code flow", () => {
   let tokenRequest: URLSearchParams | undefined
   const registrationRedirectUris: string[][] = []
   const refreshTokenRequests: URLSearchParams[] = []
+  const authorizationCodeRequests: URLSearchParams[] = []
+  const mcpMethods: string[] = []
+  let holdTokenResponse: ((params: URLSearchParams) => Promise<void>) | undefined
+  let duringRegistration: (() => Promise<void>) | undefined
+  let duringDiscovery: (() => Promise<void>) | undefined
+  let registrationSecret: string | undefined
   const authServer = createServer(async (request, response) => {
     const requestUrl = new URL(request.url ?? "/", origin || "http://127.0.0.1")
 
     if (request.method === "POST" && requestUrl.pathname === "/mcp") {
+      let body = ""
+      for await (const chunk of request) body += chunk
+      mcpMethods.push((JSON.parse(body) as { method: string }).method)
       response.writeHead(401, {
         "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
       })
@@ -40,6 +54,7 @@ describe("local OAuth authorization-code flow", () => {
     }
 
     if (request.method === "GET" && requestUrl.pathname === "/.well-known/oauth-protected-resource") {
+      await duringDiscovery?.()
       response.writeHead(200, { "Content-Type": "application/json" })
       response.end(JSON.stringify({
         resource: serverUrl,
@@ -73,28 +88,59 @@ describe("local OAuth authorization-code flow", () => {
       const metadata = JSON.parse(body) as { redirect_uris?: string[] }
       const redirectUris = metadata.redirect_uris ?? []
       registrationRedirectUris.push(redirectUris)
+      await duringRegistration?.()
       response.writeHead(201, { "Content-Type": "application/json" })
       response.end(JSON.stringify({
         client_id: "new-dynamic-client",
+        ...(registrationSecret ? { client_secret: registrationSecret } : {}),
         redirect_uris: redirectUris,
       }))
+      return
+    }
+
+    if (request.method === "GET" && requestUrl.pathname === "/authorize") {
+      const redirectUri = requestUrl.searchParams.get("redirect_uri") ?? ""
+      if (requestUrl.searchParams.get("client_id") !== "new-dynamic-client"
+        || !registrationRedirectUris.some(uris => uris.includes(redirectUri))) {
+        response.writeHead(400, { "Content-Type": "application/json" })
+        response.end(JSON.stringify({ error: "invalid_client", error_description: "unknown client_id" }))
+        return
+      }
+      const callback = new URL(redirectUri)
+      callback.searchParams.set("code", "consented-code")
+      callback.searchParams.set("state", requestUrl.searchParams.get("state")!)
+      callback.searchParams.set("iss", origin)
+      response.writeHead(302, { Location: callback.href })
+      response.end()
       return
     }
 
     if (request.method === "POST" && requestUrl.pathname === "/token") {
       let body = ""
       for await (const chunk of request) body += chunk
-      tokenRequest = new URLSearchParams(body)
-      if (tokenRequest.get("grant_type") === "refresh_token"
-        && tokenRequest.get("refresh_token") === "revoked-refresh") {
-        refreshTokenRequests.push(tokenRequest)
+      const params = new URLSearchParams(body)
+      tokenRequest = params
+      await holdTokenResponse?.(params)
+      if (params.get("grant_type") === "refresh_token"
+        && params.get("refresh_token") === "revoked-refresh") {
+        refreshTokenRequests.push(params)
         response.writeHead(400, { "Content-Type": "application/json" })
         response.end(JSON.stringify({ error: "invalid_grant" }))
         return
       }
+      if (params.get("grant_type") === "authorization_code") {
+        authorizationCodeRequests.push(params)
+        const rejected = params.get("code")
+        if (rejected === "invalid_grant" || rejected === "invalid_client") {
+          response.writeHead(400, { "Content-Type": "application/json" })
+          response.end(JSON.stringify({ error: rejected }))
+          return
+        }
+      }
       response.writeHead(200, { "Content-Type": "application/json" })
       response.end(JSON.stringify({
-        access_token: "example-access-token",
+        access_token: params.get("refresh_token") === "held-refresh" || params.get("code") === "old-code"
+          ? "displaced-token" : "example-access-token",
         refresh_token: "example-refresh-token",
         token_type: "Bearer",
         expires_in: 900,
@@ -224,6 +270,478 @@ describe("local OAuth authorization-code flow", () => {
     } finally {
       clearAllCredentials(watchedServerName)
     }
+  })
+
+  describe("browser-only unknown client recovery", () => {
+    const redirectUri = "https://callback.example.test/mcp"
+    const definition = { url: "", auth: "oauth" as const, oauth: { redirectUri } }
+
+    async function seedLostClient(name: string) {
+      await updateClientInfo(name, { clientId: "lost-registration", issuer: origin, redirectUris: [redirectUri] }, serverUrl)
+      await updateTokens(name, { accessToken: "previous-bearer", refreshToken: "revoked-refresh", issuer: origin }, serverUrl)
+    }
+
+    it("reaches consent after the user requests a fresh registration without deleting saved credentials", async () => {
+      const name = `${serverName}-lost`
+      const unrelated = `${name}-other`
+      // Older persisted pairs may lack the issuer until first use.
+      await updateClientInfo(name, { clientId: "lost-registration", redirectUris: [redirectUri] }, serverUrl)
+      await updateTokens(name, { accessToken: "previous-bearer", refreshToken: "revoked-refresh" }, serverUrl)
+      await seedLostClient(unrelated)
+      const before = await getAuthForUrl(unrelated, serverUrl)
+      const registrationCount = registrationRedirectUris.length
+      const codeCount = authorizationCodeRequests.length
+      const discoveryCount = mcpMethods.length
+      const transport = new McpOAuthProvider(name, `${serverUrl}?old=1`, { redirectUri }, { onRedirect: () => {} })
+      const attempts: URL[] = []
+
+      assert.strictEqual(await authenticate(name, serverUrl, { ...definition, url: serverUrl }, {
+        onAuthorizationUrl: () => {},
+        onAuthorizationInput: async (url, _signal, canRetryRegistration) => {
+          const attempt = new URL(url)
+          attempts.push(attempt)
+          const response = await fetch(url, { redirect: "manual" })
+          if (attempts.length === 1) {
+            assert.strictEqual(canRetryRegistration, true)
+            assert.strictEqual(attempt.searchParams.get("client_id"), "lost-registration")
+            assert.strictEqual(response.status, 400)
+            assert.deepStrictEqual(await response.json(), { error: "invalid_client", error_description: "unknown client_id" })
+            assert.strictEqual(response.headers.get("location"), null)
+            return "retry"
+          }
+          assert.strictEqual(canRetryRegistration, undefined)
+          await assert.rejects(authenticate(name, serverUrl, { ...definition, url: serverUrl }), /Interactive OAuth is in progress/)
+          await assert.rejects(transport.saveClientInformation({ client_id: "late-transport-registration" }), /superseded/)
+          assert.strictEqual((await getAuthForUrl(name, serverUrl))?.tokens?.accessToken, "previous-bearer")
+          assert.strictEqual((await getAuthForUrl(name, serverUrl))?.clientInfo?.clientId, "lost-registration")
+          assert.strictEqual(response.status, 302)
+          return response.headers.get("location")!
+        },
+      }), "authenticated")
+
+      assert.strictEqual(attempts.length, 2)
+      assert.notStrictEqual(attempts[0]!.searchParams.get("state"), attempts[1]!.searchParams.get("state"))
+      assert.notStrictEqual(attempts[0]!.searchParams.get("code_challenge"), attempts[1]!.searchParams.get("code_challenge"))
+      assert.strictEqual(registrationRedirectUris.length, registrationCount + 1)
+      assert.deepStrictEqual(mcpMethods.slice(discoveryCount), ["initialize", "initialize"])
+      await assert.rejects(transport.saveClientInformation({ client_id: "late-transport-registration" }), /superseded/)
+      assert.strictEqual(authorizationCodeRequests.length, codeCount + 1)
+      assert.strictEqual(tokenRequest?.get("client_id"), "new-dynamic-client")
+      assert.strictEqual(tokenRequest?.get("code"), "consented-code")
+      assert.strictEqual(attempts[1]!.searchParams.get("code_challenge_method"), "S256")
+      assert.strictEqual(createHash("sha256").update(tokenRequest!.get("code_verifier")!).digest("base64url"),
+        attempts[1]!.searchParams.get("code_challenge"))
+      assert.strictEqual((await getAuthForUrl(name, serverUrl))?.clientInfo?.clientId, "new-dynamic-client")
+      assert.strictEqual((await getAuthForUrl(name, serverUrl))?.tokens?.accessToken, "example-access-token")
+      assert.deepStrictEqual(await getAuthForUrl(unrelated, serverUrl), before)
+    })
+
+    for (const [label, answer, expected] of [
+      ["repeated retry", () => "retry", /Paste the full OAuth callback URL/],
+      ["unrelated error", (state: string) => `${redirectUri}?error=access_denied&state=${state}`, /access_denied/],
+      ["unsafe redirect", (state: string) => `https://other.example.test/mcp?code=x&state=${state}`, /does not match/],
+      ["invalid state", () => `${redirectUri}?code=x&state=stale`, /state mismatch/],
+    ] as const) {
+      it(`rejects ${label} without replacing credentials or exchanging a code`, async () => {
+        const name = `${serverName}-${label}`
+        await seedLostClient(name)
+        const registrations = registrationRedirectUris.length
+        const exchanges = authorizationCodeRequests.length
+        let attempts = 0
+        await assert.rejects(authenticate(name, serverUrl, { ...definition, url: serverUrl }, {
+          onAuthorizationUrl: () => {},
+          onAuthorizationInput: async (url, _signal, canRetryRegistration) => {
+            attempts++
+            assert.strictEqual(canRetryRegistration, attempts === 1 ? true : undefined)
+            return answer(new URL(url).searchParams.get("state")!)
+          },
+        }), expected)
+        assert.strictEqual(attempts, label === "repeated retry" ? 2 : 1)
+        assert.strictEqual(registrationRedirectUris.length, registrations + attempts - 1)
+        assert.strictEqual(authorizationCodeRequests.length, exchanges)
+        assert.strictEqual((await getAuthForUrl(name, serverUrl))?.clientInfo?.clientId, "lost-registration")
+        assert.strictEqual((await getAuthForUrl(name, serverUrl))?.tokens?.accessToken, "previous-bearer")
+      })
+    }
+
+    for (const rejection of ["invalid_grant", "invalid_client"]) {
+      it(`does not replay a code rejected with ${rejection} on retry`, async () => {
+        const name = `${serverName}-${rejection}-code`
+        await seedLostClient(name)
+        const registrations = registrationRedirectUris.length
+        const exchanges = authorizationCodeRequests.length
+        await assert.rejects(authenticate(name, serverUrl, { ...definition, url: serverUrl }, {
+          onAuthorizationUrl: () => {},
+          onAuthorizationInput: async (url, _signal, canRetryRegistration) => {
+            if (canRetryRegistration) return "retry"
+            const callback = new URL(redirectUri)
+            callback.searchParams.set("state", new URL(url).searchParams.get("state")!)
+            callback.searchParams.set("code", rejection)
+            callback.searchParams.set("iss", origin)
+            return callback.href
+          },
+        }), /OAuth rejected the new registration or code/)
+        assert.strictEqual(registrationRedirectUris.length, registrations + 1)
+        assert.strictEqual(authorizationCodeRequests.length, exchanges + 1)
+        assert.strictEqual((await getAuthForUrl(name, serverUrl))?.clientInfo?.clientId, "lost-registration")
+        assert.strictEqual((await getAuthForUrl(name, serverUrl))?.tokens?.accessToken, "previous-bearer")
+      })
+    }
+
+    async function allocateLoopbackUri(): Promise<string> {
+      const callbackPort = createServer()
+      await new Promise<void>(resolve => callbackPort.listen(0, "127.0.0.1", resolve))
+      const address = callbackPort.address()
+      assert.ok(address && typeof address !== "string")
+      await new Promise<void>((resolve, reject) => callbackPort.close(error => error ? reject(error) : resolve()))
+      return `http://127.0.0.1:${address.port}/callback`
+    }
+
+    it("takes over a background loopback wait and rejects the first tab after retry", async () => {
+      const loopbackUri = await allocateLoopbackUri()
+      const name = `${serverName}-loopback`
+      const localDefinition = { ...definition, url: serverUrl, oauth: { redirectUri: loopbackUri } }
+      await seedLostClient(name)
+      await updateClientInfo(name, { clientId: "lost-registration", issuer: origin, redirectUris: [loopbackUri] }, serverUrl)
+      const runtime = createOAuthRuntime()
+      const staleStarted = Promise.withResolvers<void>()
+      const releaseStale = Promise.withResolvers<void>()
+      duringRegistration = async () => {
+        duringRegistration = undefined
+        staleStarted.resolve()
+        await releaseStale.promise
+      }
+      const olderRuntime = createOAuthRuntime()
+      const staleStart = startAuth(name, `${serverUrl}?previous=1`, localDefinition, {
+        runtime: olderRuntime, authStorageOptions: { baseDir: "/unused-fixture-store-alias" },
+      }).catch(error => error)
+      await staleStarted.promise
+      const waiting = Promise.withResolvers<string>()
+      const background = authenticate(name, serverUrl, localDefinition, {
+        runtime, onAuthorizationUrl: () => {}, openAuthorizationUrl: async url => {
+          waiting.resolve(url)
+          await new Promise(() => {}) // Browser handoff has not returned when Pi takes over.
+        },
+      }).catch(error => error)
+      const oldLink = await waiting.promise
+      assert.strictEqual((await fetch(oldLink, { redirect: "manual" })).status, 400)
+      const exchanges = authorizationCodeRequests.length
+      let firstState: string | null = null
+      let replacementCallback: string | undefined
+      let proxyStart: Promise<unknown> | undefined
+      let proxyComplete: Promise<unknown> | undefined
+      duringRegistration = async () => {
+        duringRegistration = undefined
+        proxyStart = startAuth(name, `${serverUrl}?changed=1`, localDefinition, { runtime }).catch(error => error)
+        await proxyStart
+      }
+      holdTokenResponse = async params => {
+        if (params.get("code") !== "consented-code" || !replacementCallback) return
+        holdTokenResponse = undefined
+        proxyComplete = completeAuthFromInput(name, replacementCallback, { runtime }).catch(error => error)
+        await proxyComplete
+      }
+      try {
+        assert.strictEqual(await authenticate(name, serverUrl, localDefinition, {
+        runtime,
+        onAuthorizationUrl: () => {},
+        openAuthorizationUrl: async url => {
+          const response = await fetch(url, { redirect: "manual" })
+          if (response.status === 400) return
+          assert.strictEqual(response.status, 302)
+          assert.ok(firstState)
+          for (const state of [new URL(oldLink).searchParams.get("state")!, firstState]) {
+            const oldTab = new URL(loopbackUri)
+            oldTab.searchParams.set("state", state)
+            oldTab.searchParams.set("code", "first-tab-code")
+            assert.strictEqual((await fetch(oldTab)).status, 400)
+          }
+          await assert.rejects(completeAuthFromInput(name, "first-tab-code", { runtime }), /retry in the Pi prompt/)
+          await assert.rejects(completeAuthFromInput(name, response.headers.get("location")!, { runtime }), /retry in the Pi prompt/)
+          assert.strictEqual(authorizationCodeRequests.length, exchanges)
+          replacementCallback = response.headers.get("location")!
+          assert.strictEqual((await fetch(replacementCallback)).status, 200)
+        },
+        onAuthorizationInput: async (url, signal, canRetryRegistration) => {
+          if (canRetryRegistration) {
+            firstState = new URL(url).searchParams.get("state")
+            return "retry"
+          }
+          if (signal.aborted) return undefined
+          return new Promise(resolve => signal.addEventListener("abort", () => resolve(undefined), { once: true }))
+        },
+        }), "authenticated")
+      } finally {
+        releaseStale.resolve()
+        duringRegistration = undefined
+        holdTokenResponse = undefined
+      }
+      assert.match(String(await staleStart), /OAuth registration retry superseded this sign-in/)
+      assert.strictEqual(getAuthForUrl(name, serverUrl)?.tokens?.accessToken, "example-access-token")
+      assert.match(String(await proxyStart), /registration retry is already in progress/)
+      assert.match(String(await proxyComplete), /retry in the Pi prompt/)
+      assert.strictEqual((await background).name, "AbortError")
+      assert.strictEqual(authorizationCodeRequests.length, exchanges + 1)
+      assert.strictEqual(tokenRequest?.get("code"), "consented-code")
+    })
+
+    it("does not retry once proxy completion claims the original exchange", async () => {
+      const name = `${serverName}-claimed`
+      const runtime = createOAuthRuntime()
+      await seedLostClient(name)
+      const started = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      const registrations = registrationRedirectUris.length
+      const exchanges = authorizationCodeRequests.length
+      let proxy: Promise<unknown> | undefined
+      holdTokenResponse = async params => {
+        if (params.get("grant_type") === "authorization_code" && params.get("code") === "proxy-code") {
+          started.resolve()
+          await release.promise
+        }
+      }
+      try {
+        await assert.rejects(authenticate(name, serverUrl, { ...definition, url: serverUrl }, {
+          runtime, onAuthorizationUrl: () => {},
+          onAuthorizationInput: async (url, _signal, canRetryRegistration) => {
+            assert.ok(canRetryRegistration)
+            const state = new URL(url).searchParams.get("state")
+            proxy = completeAuthFromInput(name, `${redirectUri}?code=proxy-code&state=${state}&iss=${encodeURIComponent(origin)}`, { runtime })
+            await Promise.race([started.promise, proxy.then(() => { throw new Error("Proxy completed before the hold") })])
+            return "retry"
+          },
+        }), /already completing/)
+      } finally {
+        release.resolve()
+        holdTokenResponse = undefined
+      }
+      assert.strictEqual(await proxy, "authenticated")
+      assert.strictEqual(registrationRedirectUris.length, registrations)
+      assert.strictEqual(authorizationCodeRequests.length, exchanges + 1)
+    })
+
+    it("takes over a background watcher still discovering the OAuth server", async () => {
+      const name = `${serverName}-early-takeover`
+      const runtime = createOAuthRuntime()
+      const loopbackUri = await allocateLoopbackUri()
+      const config = { ...definition, url: serverUrl, oauth: { redirectUri: loopbackUri } }
+      const discovered = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      await seedLostClient(name)
+      await updateClientInfo(name, { clientId: "lost-registration", issuer: origin, redirectUris: [loopbackUri] }, serverUrl)
+      duringDiscovery = async () => {
+        duringDiscovery = undefined
+        discovered.resolve()
+        await release.promise
+      }
+      const background = authenticate(name, serverUrl, config, { runtime }).catch(error => error)
+      await discovered.promise
+      const interactive = authenticate(name, serverUrl, config, {
+        runtime, onAuthorizationUrl: () => {},
+        onAuthorizationInput: async (url, _signal, canRetryRegistration) => {
+          const result = await fetch(url, { redirect: "manual" })
+          if (canRetryRegistration) {
+            assert.strictEqual(result.status, 400)
+            return "retry"
+          }
+          return result.headers.get("location")!
+        },
+      })
+      release.resolve()
+      assert.strictEqual(await interactive, "authenticated")
+      assert.strictEqual((await background).name, "AbortError")
+    })
+
+    it("rejects a proxy-pasted callback for the wrong destination", async () => {
+      const name = `${serverName}-proxy-unsafe`
+      await seedLostClient(name)
+      const { authorizationUrl } = await startAuth(name, serverUrl, { ...definition, url: serverUrl })
+      const expectedState = new URL(authorizationUrl).searchParams.get("state")
+      const exchanges = authorizationCodeRequests.length
+      await assert.rejects(completeAuthFromInput(name, `https://elsewhere.example.test/mcp?code=x&state=${expectedState}`), /does not match/)
+      await assert.rejects(completeAuthFromInput(name, `/mcp?code=x&state=${expectedState}`), /Paste the full/)
+      assert.strictEqual(authorizationCodeRequests.length, exchanges)
+      assert.strictEqual(await completeAuthFromInput(name, `?code=x&state=${expectedState}&iss=${encodeURIComponent(origin)}`), "authenticated")
+    })
+
+    it("preserves new consent when an old refresh returns after the same client ID gets a new secret", async () => {
+      const name = `${serverName}-old-refresh`
+      await updateClientInfo(name, {
+        clientId: "new-dynamic-client", clientSecret: "old-fixture-secret", issuer: origin, redirectUris: [redirectUri],
+      }, serverUrl)
+      registrationSecret = "replacement-fixture-secret"
+      await updateTokens(name, { accessToken: "previous-bearer", refreshToken: "held-refresh", expiresAt: 1, issuer: origin }, serverUrl)
+      const refreshing = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      holdTokenResponse = async params => {
+        if (params.get("refresh_token") === "held-refresh") {
+          refreshing.resolve()
+          await release.promise
+        }
+      }
+      const refresh = getValidToken(name, serverUrl, { definition })
+      try {
+        await refreshing.promise
+        // Retain the old client but make the interactive leg reach /authorize instead of refreshing it.
+        await updateTokens(name, { accessToken: "previous-bearer", issuer: origin }, serverUrl)
+        assert.strictEqual(await authenticate(name, serverUrl, { ...definition, url: serverUrl }, {
+          onAuthorizationUrl: () => {},
+          onAuthorizationInput: async (url, _signal, canRetryRegistration) => {
+            if (canRetryRegistration) return "retry"
+            return (await fetch(url, { redirect: "manual" })).headers.get("location")!
+          },
+        }), "authenticated")
+      } finally {
+        release.resolve()
+        await refresh
+        holdTokenResponse = undefined
+        registrationSecret = undefined
+      }
+      const saved = await getAuthForUrl(name, serverUrl)
+      assert.strictEqual(saved?.clientInfo?.clientId, "new-dynamic-client")
+      assert.strictEqual(saved?.clientInfo?.clientSecret, "replacement-fixture-secret")
+      assert.strictEqual(saved?.tokens?.accessToken, "example-access-token")
+    })
+
+    it("rejects a refresh grant selected before consent but not yet dispatched", async () => {
+      const name = `${serverName}-selected-refresh`
+      await updateClientInfo(name, { clientId: "new-dynamic-client", issuer: origin, redirectUris: [redirectUri] }, serverUrl)
+      await updateTokens(name, { accessToken: "previous-bearer", refreshToken: "revoked-refresh", issuer: origin }, serverUrl)
+      const provider = new McpOAuthProvider(name, serverUrl, { redirectUri }, { onRedirect: () => {} })
+      const selected = await provider.tokens()
+      assert.strictEqual(selected?.refresh_token, "revoked-refresh")
+      assert.strictEqual(await authenticate(name, serverUrl, { ...definition, url: serverUrl }, {
+        onAuthorizationUrl: () => {},
+        onAuthorizationInput: async (url, _signal, canRetryRegistration) => canRetryRegistration
+          ? "retry" : (await fetch(url, { redirect: "manual" })).headers.get("location")!,
+      }), "authenticated")
+      await assert.rejects(Promise.resolve(provider.addClientAuthentication(
+        new Headers(), new URLSearchParams({ grant_type: "refresh_token", refresh_token: selected.refresh_token }),
+        new URL(`${origin}/token`),
+      )), /OAuth registration retry superseded this sign-in/)
+      assert.strictEqual(getAuthForUrl(name, serverUrl)?.tokens?.accessToken, "example-access-token")
+    })
+
+    it("keeps the replacement when another runtime's old consent returns late", async () => {
+      const name = `${serverName}-old-code`
+      await seedLostClient(name)
+      const oldRuntime = createOAuthRuntime()
+      const started = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      holdTokenResponse = async params => {
+        if (params.get("code") === "old-code") {
+          started.resolve()
+          await release.promise
+        }
+      }
+      const config = { ...definition, url: serverUrl }
+      const oldFlow = await startAuth(name, serverUrl, config, { runtime: oldRuntime })
+      const state = new URL(oldFlow.authorizationUrl).searchParams.get("state")
+      const oldExchange = completeAuthFromInput(name, `${redirectUri}?code=old-code&state=${state}&iss=${encodeURIComponent(origin)}`, { runtime: oldRuntime }).catch(error => error)
+      try {
+        await started.promise
+        assert.strictEqual(await authenticate(name, serverUrl, config, {
+          onAuthorizationUrl: () => {},
+          onAuthorizationInput: async (url, _signal, canRetryRegistration) => {
+            if (canRetryRegistration) return "retry"
+            return (await fetch(url, { redirect: "manual" })).headers.get("location")!
+          },
+        }), "authenticated")
+      } finally {
+        release.resolve()
+        holdTokenResponse = undefined
+      }
+      assert.match(String(await oldExchange), /OAuth registration retry superseded this sign-in/)
+      assert.strictEqual(authorizationCodeRequests.find(params => params.get("code") === "old-code")?.get("client_id"), "lost-registration")
+      assert.strictEqual(getAuthForUrl(name, serverUrl)?.clientInfo?.clientId, "new-dynamic-client")
+      assert.strictEqual(getAuthForUrl(name, serverUrl)?.tokens?.accessToken, "example-access-token")
+    })
+
+    it("keeps an intervening sign-in when a retry exchange returns late", async () => {
+      const name = `${serverName}-late-retry`
+      await seedLostClient(name)
+      const cacheSetting = process.env.PI_MCP_ADAPTER_DISABLE_AUTH_CACHE
+      delete process.env.PI_MCP_ADAPTER_DISABLE_AUTH_CACHE
+      holdTokenResponse = async params => {
+        if (params.get("code") === "consented-code") {
+          await updateTokens(name, { accessToken: "previous-bearer", refreshToken: "rotated-refresh", issuer: origin }, serverUrl)
+        }
+      }
+      try {
+        await assert.rejects(authenticate(name, serverUrl, { ...definition, url: serverUrl }, {
+          onAuthorizationUrl: () => {},
+          onAuthorizationInput: async (url, _signal, canRetryRegistration) => {
+            if (canRetryRegistration) return "retry"
+            return (await fetch(url, { redirect: "manual" })).headers.get("location")!
+          },
+        }), /Saved OAuth credentials changed/)
+        const current = await getAuthForUrl(name, serverUrl)
+        assert.strictEqual(current?.clientInfo?.clientId, "lost-registration")
+        assert.strictEqual(current?.tokens?.accessToken, "previous-bearer")
+        assert.strictEqual(current?.tokens?.refreshToken, "rotated-refresh")
+      } finally {
+        holdTokenResponse = undefined
+        if (cacheSetting !== undefined) process.env.PI_MCP_ADAPTER_DISABLE_AUTH_CACHE = cacheSetting
+      }
+    })
+
+    it("leaves the original pair in place when a replacement exchange is cancelled", async () => {
+      const name = `${serverName}-cancelled-retry`
+      const runtime = createOAuthRuntime()
+      const controller = new AbortController()
+      const reason = new Error("Cancelled replacement consent")
+      const loopbackUri = await allocateLoopbackUri()
+      const config = { ...definition, url: serverUrl, oauth: { redirectUri: loopbackUri } }
+      let cancelledCallback: string | undefined
+      await seedLostClient(name)
+      await updateClientInfo(name, { clientId: "lost-registration", issuer: origin, redirectUris: [loopbackUri] }, serverUrl)
+      holdTokenResponse = async params => {
+        if (params.get("code") === "consented-code") controller.abort(reason)
+      }
+      try {
+        await assert.rejects(authenticate(name, serverUrl, config, {
+          runtime, signal: controller.signal,
+          onAuthorizationUrl: () => {},
+          onAuthorizationInput: async (url, _signal, canRetryRegistration) => {
+            if (canRetryRegistration) return "retry"
+            cancelledCallback = (await fetch(url, { redirect: "manual" })).headers.get("location")!
+            return cancelledCallback
+          },
+        }), reason)
+        assert.strictEqual(hasPendingAuth(name, undefined, runtime), false)
+        assert.strictEqual(getAuthForUrl(name, serverUrl)?.clientInfo?.clientId, "lost-registration")
+        assert.strictEqual(getAuthForUrl(name, serverUrl)?.tokens?.accessToken, "previous-bearer")
+        assert.ok(cancelledCallback)
+        const stale = await fetch(cancelledCallback).catch(() => undefined)
+        assert.ok(!stale || stale.status === 400)
+        holdTokenResponse = undefined
+        assert.strictEqual(await authenticate(name, serverUrl, config, {
+          runtime, onAuthorizationUrl: () => {},
+          onAuthorizationInput: async (url, _signal, canRetryRegistration) => canRetryRegistration
+            ? "retry" : (await fetch(url, { redirect: "manual" })).headers.get("location")!,
+        }), "authenticated")
+      } finally {
+        holdTokenResponse = undefined
+      }
+    })
+
+    it("does not offer registration retry for a pinned client", async () => {
+      const name = `${serverName}-pinned`
+      await seedLostClient(name)
+      const count = registrationRedirectUris.length
+      await assert.rejects(authenticate(name, serverUrl, {
+        ...definition, url: serverUrl, oauth: { redirectUri, clientId: "pinned-client" },
+      }, {
+        onAuthorizationUrl: () => {},
+        onAuthorizationInput: async (url, _signal, canRetryRegistration) => {
+          assert.strictEqual(canRetryRegistration, undefined)
+          assert.strictEqual(new URL(url).searchParams.get("client_id"), "pinned-client")
+          return "retry"
+        },
+      }), /Paste the full OAuth callback URL/)
+      assert.strictEqual(registrationRedirectUris.length, count)
+      assert.strictEqual((await getAuthForUrl(name, serverUrl))?.clientInfo?.clientId, "pinned-client")
+    })
   })
 
   it("re-registers a stale dynamic client after a refresh invalid_grant", async () => {

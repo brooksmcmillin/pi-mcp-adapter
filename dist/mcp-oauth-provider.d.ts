@@ -6,10 +6,14 @@
  */
 import { type AddClientAuthentication, type OAuthClientInformationContext, type OAuthClientProvider, type OAuthDiscoveryState } from "@modelcontextprotocol/client";
 import type { OAuthClientInformationMixed, OAuthClientMetadata, OAuthTokens } from "@modelcontextprotocol/client";
-import { type AuthStorageOptions, type OAuthAuthority } from "./mcp-auth.ts";
+import { type AuthStorageOptions, type OAuthAuthority, type StoredTokens, type StoredClientInfo } from "./mcp-auth.ts";
 import { type OAuthFetch } from "./mcp-auth-fetch.ts";
 import { type CodingEnrollmentConfig } from "./mcp-coding-auth.ts";
 import { type CodingRenewalPause, type CodingWaitOptions } from "./coding-call-recovery.ts";
+export type DynamicRegistrationRetry = {
+    clientInfo: StoredClientInfo;
+    tokens: StoredTokens | undefined;
+};
 declare const DEFAULT_OAUTH_CALLBACK_HOST = "127.0.0.1";
 declare const DEFAULT_OAUTH_CALLBACK_PORT = 19876;
 declare const DEFAULT_OAUTH_CALLBACK_PATH = "/callback";
@@ -55,6 +59,10 @@ export declare class McpOAuthProvider implements OAuthClientProvider {
     private authFetch;
     private active;
     private flowClientInfo;
+    private registrationRetry;
+    private tokenRequestClient;
+    private refreshGrant;
+    private readonly assertOrdinaryWrite;
     private flowCodeVerifier;
     private flowDiscoveryState;
     private flowIssuerMismatch;
@@ -78,9 +86,12 @@ export declare class McpOAuthProvider implements OAuthClientProvider {
     /** Use the same credential-aware fetch in the SDK and transport. */
     private enableCoding;
     private adoptCodingSession;
+    assertGrantDispatch(init?: RequestInit): void;
     getAuthFetch(): OAuthFetch;
     get basicEnrollmentEnabled(): boolean;
     get codingEnrollmentEnabled(): boolean;
+    /** Retry consent without changing the saved client/token pair until consent succeeds. */
+    retryDynamicRegistration(previous: DynamicRegistrationRetry): void;
     /** Explicit interactive sign-in only; never serve an old bearer to the SDK. */
     requestEnrollmentConsent(): void;
     runPendingCodingCall<T>(call: () => Promise<T>, options: CodingWaitOptions): Promise<T>;

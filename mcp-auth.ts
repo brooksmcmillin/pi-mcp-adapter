@@ -49,6 +49,8 @@ export type OAuthAuthority = () => void;
 type OAuthLifecycleRecord = {
   generation: object;
   revocations: number;
+  registrationRevision?: object;
+  registrationReplacement?: object;
   basicConsentKeys?: Set<string>;
   basicCleared?: boolean;
 };
@@ -83,6 +85,38 @@ export function captureOAuthAuthority(serverName: string, assertNow = true, opti
   };
   if (assertNow) assertAuthority();
   return assertAuthority;
+}
+
+/** Fence delayed registration writes across runtimes that share the same credential slot. */
+export function captureRegistrationAuthority(serverName: string, options: AuthStorageOptions): OAuthAuthority {
+  const record = getOAuthLifecycleRecord(serverName, options);
+  const revision = record.registrationRevision;
+  return () => {
+    if (record.registrationRevision !== revision) throw new Error('OAuth registration retry superseded this sign-in');
+  };
+}
+
+export function beginOAuthRegistrationReplacement(serverName: string, options: AuthStorageOptions): () => void {
+  const record = getOAuthLifecycleRecord(serverName, options);
+  if (record.registrationReplacement) throw new Error('OAuth registration retry is already in progress in Pi');
+  const replacement = {};
+  record.registrationRevision = replacement;
+  record.registrationReplacement = replacement;
+  return () => {
+    if (record.registrationReplacement === replacement) delete record.registrationReplacement;
+  };
+}
+
+export function captureOrdinaryOAuthWriteAuthority(serverName: string, options: AuthStorageOptions): OAuthAuthority {
+  const record = getOAuthLifecycleRecord(serverName, options);
+  const checkRevision = captureRegistrationAuthority(serverName, options);
+  const startedDuringReplacement = Boolean(record.registrationReplacement);
+  return () => {
+    checkRevision();
+    if (startedDuringReplacement || record.registrationReplacement) {
+      throw new Error('OAuth registration retry is already in progress in Pi; reconnect after consent');
+    }
+  };
 }
 
 /** Basic consent and proof exchanges must not install after an SDK credential clear. */

@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { authenticate, createOAuthRuntime, shutdownOAuth } from "../mcp-auth-flow.ts";
 import * as callbacks from "../mcp-callback-server.ts";
 import * as auth from "../mcp-auth.ts";
-import { beginOAuthRevocation, getAuthStorageOptions, resetTestAuthSecretStore, saveAuthEntry } from "../mcp-auth.ts";
+import { beginOAuthRegistrationReplacement, beginOAuthRevocation, getAuthStorageOptions, resetTestAuthSecretStore, saveAuthEntry } from "../mcp-auth.ts";
 
 type OAuthProviderLike = {
   tokens?: () => Promise<unknown>;
@@ -285,7 +285,30 @@ describe("McpServerManager.reconnect", () => {
     expect(manager.getConnection("remote")).toBe(c1);
   });
 
-  it("does not publish a reconnect superseded by an incompatible OAuth attempt during task attachment", async () => {
+  it("rejects both callers when OAuth replacement supersedes a shared unpublished connect", async () => {
+    const { McpServerManager } = await import("../server-manager.ts");
+    const manager = new McpServerManager();
+    const oauthDef = { ...def, auth: "oauth" as const };
+    const attached = deferred();
+    const releaseAttachment = deferred();
+    mocks.taskAttachImplementations.push(async () => {
+      attached.resolve();
+      await releaseAttachment.promise;
+    });
+    const original = manager.connect("shared-attachment", oauthDef);
+    await attached.promise;
+    const joined = manager.connect("shared-attachment", oauthDef);
+    await Promise.resolve();
+    beginOAuthRegistrationReplacement("shared-attachment", {})();
+    releaseAttachment.resolve();
+    const results = await Promise.allSettled([original, joined]);
+    expect(results.map(result => result.status)).toEqual(["rejected", "rejected"]);
+    expect(manager.getConnection("shared-attachment")).toBeUndefined();
+    expect(mocks.clients).toHaveLength(1);
+    expect(mocks.clients[0].close).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["logout", "registration replacement"])("does not publish a reconnect superseded by %s during task attachment", async (reason) => {
     const { McpServerManager } = await import("../server-manager.ts");
     const manager = new McpServerManager();
     const oauthDef = { ...def, auth: "oauth" as const };
@@ -300,8 +323,9 @@ describe("McpServerManager.reconnect", () => {
 
     const reconnecting = manager.reconnect("attachment-race", oauthDef, stale);
     await attachmentStarted.promise;
-    const releaseRevocation = beginOAuthRevocation("attachment-race");
-    releaseRevocation();
+    const release = reason === "logout" ? beginOAuthRevocation("attachment-race")
+      : beginOAuthRegistrationReplacement("attachment-race", {});
+    release();
     const replacement = await manager.reconnect("attachment-race", oauthDef, stale);
     const delayedCandidate = mocks.clients[1];
 

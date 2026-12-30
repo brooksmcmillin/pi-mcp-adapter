@@ -5,6 +5,7 @@
  * Handles OAuth client registration, token storage, and authorization redirection.
  */
 
+import { isDeepStrictEqual } from "node:util"
 import {
   UnauthorizedError,
   type FetchLike,
@@ -22,10 +23,12 @@ import {
   getAuthForUrl,
   updateTokens,
   updateClientInfo,
+  saveAuthEntry,
   clearAllCredentials,
   clearCodeVerifier,
   invalidateAuthEntryCache,
   captureOAuthAuthority,
+  captureOrdinaryOAuthWriteAuthority,
   type AuthEntry,
   type AuthStorageOptions,
   type OAuthAuthority,
@@ -72,6 +75,7 @@ function defaultClientUri(): string | undefined {
 
 type IssuerBoundClientInformation = OAuthClientInformationMixed & { issuer?: string }
 type IssuerBoundTokens = OAuthTokens & { issuer?: string }
+export type DynamicRegistrationRetry = { clientInfo: StoredClientInfo; tokens: StoredTokens | undefined }
 
 function issuersMatch(first: string, second: string): boolean {
   return first === second
@@ -264,6 +268,10 @@ export class McpOAuthProvider implements OAuthClientProvider {
   private authFetch: OAuthFetch
   private active = true
   private flowClientInfo: StoredClientInfo | undefined
+  private registrationRetry: DynamicRegistrationRetry | undefined
+  private tokenRequestClient: { id: string; dynamicRevision?: DynamicRegistrationRetry } | undefined
+  private refreshGrant: DynamicRegistrationRetry | undefined
+  private readonly assertOrdinaryWrite: OAuthAuthority
   private flowCodeVerifier: string | undefined
   private flowDiscoveryState: OAuthDiscoveryState | undefined
   private flowIssuerMismatch = false
@@ -294,6 +302,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
     authority?: OAuthAuthority,
   ) {
     this.assertAuthority = authority ?? captureOAuthAuthority(serverName, true, storageOptions)
+    this.assertOrdinaryWrite = captureOrdinaryOAuthWriteAuthority(serverName, storageOptions)
     this.assertAuthority()
     if (config.clientId === undefined && config.clientMetadataUrl !== undefined) {
       this.clientMetadataUrl = config.clientMetadataUrl
@@ -392,14 +401,35 @@ export class McpOAuthProvider implements OAuthClientProvider {
     if (config) { this.enableCoding(config); this.setAuthFetch(this.authFetch) }
   }
 
+  assertGrantDispatch(init?: RequestInit): void {
+    // The SDK sends grants as URLSearchParams; MCP requests use JSON.
+    if (init?.body instanceof URLSearchParams) {
+      const grant = init.body.get("grant_type")
+      if (grant === "refresh_token" || grant === "authorization_code") {
+        this.throwIfInactive()
+        if (!this.registrationRetry) this.assertOrdinaryWrite()
+      }
+    }
+  }
+
   getAuthFetch(): OAuthFetch {
     return Object.assign((...args: Parameters<OAuthFetch>) => {
       this.adoptCodingSession()
+      this.assertGrantDispatch(args[1])
       return this.authFetch(...args)
     }, { throwIfHeaderResolutionFailed: () => this.authFetch.throwIfHeaderResolutionFailed() })
   }
   get basicEnrollmentEnabled(): boolean { return this.basic !== undefined }
   get codingEnrollmentEnabled(): boolean { this.adoptCodingSession(); return this.coding !== undefined }
+
+  /** Retry consent without changing the saved client/token pair until consent succeeds. */
+  retryDynamicRegistration(previous: DynamicRegistrationRetry): void {
+    this.throwIfInactive()
+    if (this.config.clientId || this.config.clientMetadataUrl || this.basic || this.codingEnrollmentEnabled) {
+      throw new Error("OAuth registration retry requires a dynamic client")
+    }
+    this.registrationRetry = previous
+  }
 
   /** Explicit interactive sign-in only; never serve an old bearer to the SDK. */
   requestEnrollmentConsent(): void {
@@ -553,6 +583,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
         : undefined
       if (issuer && (storedClient?.issuer !== issuer || storedClient.configPreRegistered !== true)) {
         this.throwIfInactive()
+        this.assertOrdinaryWrite()
         updateClientInfo(
           this.serverName,
           { clientId: this.config.clientId, issuer, configPreRegistered: true },
@@ -575,7 +606,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
 
     // Keep client registration associated with this in-flight flow even if
     // another runtime writes the shared persistent entry for the same name.
-    const clientInfo = this.flowClientInfo ?? stored?.clientInfo
+    const clientInfo = this.flowClientInfo ?? (this.registrationRetry ? undefined : stored?.clientInfo)
     // Enrolled launches do not need to register an OAuth client just to replace proofs.
     if (this.coding && stored?.tokens && !clientInfo) {
       return { client_id: "pi-coding-enrollment-v1", issuer: this.coding.issuer } as IssuerBoundClientInformation
@@ -628,6 +659,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
         clientInfo.issuer = issuer
         this.flowClientInfo = clientInfo
         this.throwIfInactive()
+        this.assertOrdinaryWrite()
         updateClientInfo(this.serverName, clientInfo, this.serverUrl, this.storageOptions)
       }
       // Keep a stale dynamic registration available for its refresh attempt,
@@ -665,6 +697,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
    */
   async saveClientInformation(info: OAuthClientInformationMixed): Promise<void> {
     this.throwIfInactive()
+    if (!this.registrationRetry) this.assertOrdinaryWrite()
     const issuer = this.discoveredIssuer ?? (info as IssuerBoundClientInformation).issuer
     if (this.config.clientId && info.client_id === this.config.clientId) {
       updateClientInfo(
@@ -693,7 +726,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
     this.flowClientInfo = clientInfo
     this.invalidatedClientId = undefined
     this.lastObservedClientId = clientInfo.clientId
-    updateClientInfo(this.serverName, clientInfo, this.serverUrl, this.storageOptions)
+    if (!this.registrationRetry) updateClientInfo(this.serverName, clientInfo, this.serverUrl, this.storageOptions)
   }
 
   /**
@@ -722,6 +755,8 @@ export class McpOAuthProvider implements OAuthClientProvider {
       this.throwIfInactive()
       return tokens ? toOAuthTokens(tokens) : undefined
     }
+    if (this.registrationRetry) return undefined
+
     // Once this provider rejects a token, bypass its process-local cache until
     // another process replaces that token in shared secure storage.
     if (this.invalidatedAccessToken !== undefined) {
@@ -738,10 +773,15 @@ export class McpOAuthProvider implements OAuthClientProvider {
     if (issuer && entry.tokens.issuer === undefined) {
       entry.tokens.issuer = issuer
       this.throwIfInactive()
+      this.assertOrdinaryWrite()
       updateTokens(this.serverName, entry.tokens, this.serverUrl, this.storageOptions)
     }
     if (ctx !== undefined) {
       this.pendingAuthAccessToken = entry.tokens.accessToken
+    }
+    if (!this.config.clientId && !this.config.clientMetadataUrl) {
+      this.refreshGrant = entry.clientInfo && entry.tokens.refreshToken
+        ? structuredClone({ clientInfo: entry.clientInfo, tokens: entry.tokens }) : undefined
     }
 
     return toOAuthTokens(entry.tokens)
@@ -799,7 +839,28 @@ export class McpOAuthProvider implements OAuthClientProvider {
       ...(issuer === undefined ? {} : { issuer }),
     }
     this.throwIfInactive()
-    updateTokens(this.serverName, storedTokens, this.serverUrl, this.storageOptions)
+    if (this.registrationRetry) {
+      invalidateAuthEntryCache(this.serverName, this.storageOptions)
+      const entry = getAuthForUrl(this.serverName, this.serverUrl, this.storageOptions)
+      if (!this.flowClientInfo || !entry || !isDeepStrictEqual(entry.clientInfo, this.registrationRetry.clientInfo)
+        || !isDeepStrictEqual(entry.tokens, this.registrationRetry.tokens)) {
+        throw new Error("Saved OAuth credentials changed during sign-in. Start a new sign-in from Pi.")
+      }
+      saveAuthEntry(this.serverName, { ...entry, clientInfo: this.flowClientInfo, tokens: storedTokens }, this.serverUrl, this.storageOptions)
+    } else {
+      this.assertOrdinaryWrite()
+      if (this.tokenRequestClient) {
+        invalidateAuthEntryCache(this.serverName, this.storageOptions)
+        const entry = getAuthForUrl(this.serverName, this.serverUrl, this.storageOptions)
+        const revision = this.tokenRequestClient.dynamicRevision
+        if (entry?.clientInfo?.clientId !== this.tokenRequestClient.id || (revision &&
+          (!isDeepStrictEqual(entry.clientInfo, revision.clientInfo) || !isDeepStrictEqual(entry.tokens, revision.tokens)))) {
+          throw new Error("OAuth client changed during token exchange")
+        }
+      }
+      updateTokens(this.serverName, storedTokens, this.serverUrl, this.storageOptions)
+    }
+    this.tokenRequestClient = undefined
     this.invalidatedAccessToken = undefined
     this.lastSavedAccessToken = storedTokens.accessToken
     // Discovery must survive the browser redirect so the callback can verify
@@ -915,8 +976,13 @@ export class McpOAuthProvider implements OAuthClientProvider {
    */
   async invalidateCredentials(type: "all" | "client" | "tokens" | "verifier" | "discovery"): Promise<void> {
     this.throwIfInactive()
+    if (this.registrationRetry && (type === "client" || type === "tokens")) {
+      // The SDK asks to invalidate before retrying a rejected token exchange.
+      throw new Error("OAuth rejected the new registration or code. Start a new sign-in from Pi.")
+    }
     switch (type) {
       case "all":
+        this.assertOrdinaryWrite()
         if (this.basic) {
           this.pendingBasic = undefined
           this.pendingEnrollmentAuthority = undefined
@@ -985,6 +1051,25 @@ export class McpOAuthProvider implements OAuthClientProvider {
       return
     }
 
+    const grant = params.get("grant_type")
+    if (!this.registrationRetry && (grant === "authorization_code" || grant === "refresh_token")) {
+      this.assertOrdinaryWrite()
+      const entry = getAuthForUrl(this.serverName, this.serverUrl, this.storageOptions)
+      const registered = entry?.clientInfo
+      const dynamic = !this.config.clientId && !this.config.clientMetadataUrl && registered
+      if (dynamic && (registered.clientId !== clientInfo.client_id || registered.clientSecret !== clientInfo.client_secret)) {
+        throw new Error("OAuth client changed before token exchange")
+      }
+      const selectedRefresh = grant === "refresh_token" ? this.refreshGrant : undefined
+      if (selectedRefresh && (selectedRefresh.tokens?.refreshToken !== params.get("refresh_token")
+        || !isDeepStrictEqual(registered, selectedRefresh.clientInfo) || !isDeepStrictEqual(entry?.tokens, selectedRefresh.tokens))) {
+        throw new Error("Saved OAuth credentials changed before token exchange")
+      }
+      this.tokenRequestClient = {
+        id: clientInfo.client_id,
+        ...(dynamic ? { dynamicRevision: selectedRefresh ?? structuredClone({ clientInfo: registered, tokens: entry.tokens }) } : {}),
+      }
+    }
     const supportedMethods = metadata?.token_endpoint_auth_methods_supported ?? []
     const hasClientSecret = clientInfo.client_secret !== undefined
     let authMethod: "client_secret_basic" | "client_secret_post" | "none"

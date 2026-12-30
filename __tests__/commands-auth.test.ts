@@ -227,6 +227,31 @@ describe("authenticateServer", () => {
     );
   });
 
+  it("offers the retry instruction only on the eligible prompt", async () => {
+    const first = "https://auth.example.com/authorize?state=old";
+    const replacement = "https://auth.example.com/authorize?state=new";
+    const callback = "http://localhost:3118/callback?code=code&state=new";
+    const { signal } = new AbortController();
+    const ui = {
+      notify: vi.fn(), setStatus: vi.fn(),
+      input: vi.fn<(title: string) => Promise<string>>()
+        .mockResolvedValueOnce("retry").mockResolvedValueOnce(callback),
+    };
+    mocks.authenticate.mockImplementationOnce(async (_name, _url, _definition, options) => {
+      expect(await options.onAuthorizationInput(first, signal, true)).toBe("retry");
+      expect(await options.onAuthorizationInput(replacement, signal)).toBe(callback);
+      return "authenticated";
+    });
+    const { authenticateServer } = await import("../commands.ts");
+    const result = await authenticateServer("sentry", {
+      mcpServers: { sentry: { url: "https://mcp.sentry.dev/mcp", auth: "oauth" } },
+    }, { hasUI: true, ui } as any, async () => {});
+    expect(result.ok).toBe(true);
+    expect(ui.input.mock.calls[0]?.[0]).toContain('type "retry"');
+    expect(ui.input.mock.calls[1]?.[0]).toContain(replacement);
+    expect(ui.input.mock.calls[1]?.[0]).not.toContain('type "retry"');
+  });
+
   it.each([24, 48, 80])("keeps the full OAuth URL clickable at width %i without a confirmation", async (width) => {
     const authorizationUrl = `https://auth.example.com/authorize?resource=https%3A%2F%2Fmcp.sentry.dev%2Fmcp&state=${"a".repeat(100)}`;
     const callbackUrl = "http://localhost:3118/callback?code=code&state=state";

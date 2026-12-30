@@ -2941,6 +2941,12 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
               details: { mode: "auth-complete", error: "missing_input" },
             };
           }
+          if (parsedArgs?.redirectUrl != null && !URL.canParse(input.trim())) {
+            return {
+              content: [{ type: "text" as const, text: "Paste the full OAuth callback URL in `redirectUrl`." }],
+              details: { mode: "auth-complete", error: "invalid_redirect_url" },
+            };
+          }
           return signal
             ? proxyModes.executeAuthComplete(proxyState, params.server, input, signal)
             : proxyModes.executeAuthComplete(proxyState, params.server, input);

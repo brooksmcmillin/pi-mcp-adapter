@@ -2596,6 +2596,13 @@ describe("mcpAdapter session lifecycle", () => {
       "demo",
       "http://localhost:19876/callback?code=abc&state=state",
     );
+    const malformed = await proxyTool.execute("call-3", {
+      action: "auth-complete", server: "demo", args: { redirectUrl: "/callback?code=abc&state=state" },
+    });
+    expect(malformed.details.error).toBe("invalid_redirect_url");
+    expect(mocks.executeAuthComplete).toHaveBeenCalledTimes(1);
+    await proxyTool.execute("call-4", { action: "auth-complete", server: "demo", args: { code: "abc" } });
+    expect(mocks.executeAuthComplete).toHaveBeenLastCalledWith(state, "demo", "abc");
   });
 
   it("rejects an unknown proxy action instead of running another mode", async () => {

@@ -505,12 +505,13 @@ export async function authenticateServer(
           { signal: pairingSignal },
         ).then(() => { if (!pairingSignal.aborted) cancel(); }, cancel);
       },
-      onAuthorizationInput: async (authorizationUrl, inputSignal) => {
+      onAuthorizationInput: async (authorizationUrl, inputSignal, canRetryRegistration) => {
         if (inputSignal.aborted) return undefined;
         return ui.input(
           `Complete ${serverName} OAuth\n\n` +
             `${terminalHyperlink("Open authorization page", authorizationUrl)}\n${terminalHyperlink(authorizationUrl, authorizationUrl)}\n\n` +
-            "Approve access, then paste the full callback URL from the browser address bar below.",
+            "Approve access, then paste the full callback URL from the browser address bar below." +
+            (canRetryRegistration ? '\nIf the browser says the client is unknown, type "retry" to register a new client.' : ""),
           undefined,
           { signal: inputSignal },
         );

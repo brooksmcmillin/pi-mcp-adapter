@@ -6,7 +6,7 @@
 import { auth as runSdkAuth, extractWWWAuthenticateParams, LATEST_PROTOCOL_VERSION, RegistrationRejectedError, UnauthorizedError, validateClientMetadataUrl, } from "@modelcontextprotocol/client";
 import { getOAuthCallbackPort, McpOAuthProvider, } from "./mcp-oauth-provider.js";
 import { ensureCallbackServer, waitForCallback, cancelPendingCallback, stopCallbackServer, stopCallbackServerIfIdle, releaseCallbackServer, } from "./mcp-callback-server.js";
-import { getAuthForUrl, getAuthEntry, clearAllCredentials, clearClientInfo, clearCodeVerifier, getOAuthState, clearOAuthState, getAuthStorageIdentity, beginOAuthRevocation, captureBasicEnrollmentAuthority, captureOAuthAuthority, OAuthCredentialStoreError, } from "./mcp-auth.js";
+import { getAuthForUrl, getAuthEntry, clearAllCredentials, clearClientInfo, clearCodeVerifier, getOAuthState, clearOAuthState, captureRegistrationAuthority, beginOAuthRegistrationReplacement, captureOrdinaryOAuthWriteAuthority, getAuthStorageIdentity, beginOAuthRevocation, captureBasicEnrollmentAuthority, captureOAuthAuthority, OAuthCredentialStoreError, } from "./mcp-auth.js";
 import { isServerDisabled } from "./types.js";
 import { formatTerminalError, interpolateEnvVars } from "./utils.js";
 import { createOAuthFetch, oauthHeaderResolver, resolveOAuthHeaders } from "./mcp-auth-fetch.js";
@@ -351,14 +351,12 @@ export function explainRegistrationRejection(error, serverUrl) {
  * Start OAuth authentication flow for a server.
  * Returns the authorization URL when browser authorization is required.
  */
-export async function startAuth(serverName, serverUrl, definition, options = {}, operationAuthority) {
+export async function startAuth(serverName, serverUrl, definition, options = {}, operationAuthority, registrationRetry) {
     if (isServerDisabled(definition))
         throw new Error(`MCP server "${serverName}" is disabled`);
     const lifecycle = operationAuthority ?? captureOAuthAuthority(serverName, true, options.authStorageOptions);
     const checkClear = definition?.oauth && definition.oauth.basicEnrollment
         ? captureBasicEnrollmentAuthority(serverName, options.authStorageOptions ?? {}) : undefined;
-    const authority = checkClear ? () => { lifecycle(); checkClear(); } : lifecycle;
-    authority();
     const runtime = getRuntime(options);
     const runtimeState = getRuntimeState(runtime);
     const config = definition ? extractOAuthConfig(definition) : {};
@@ -366,6 +364,22 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
     const signal = combineAbortSignals(runtime.signal, options.signal);
     const generation = runtimeState.generation;
     throwIfAborted(signal);
+    const authKey = getPendingAuthKey(serverName, authStorageOptions);
+    const checkRegistration = registrationRetry
+        ? captureRegistrationAuthority(serverName, authStorageOptions)
+        : captureOrdinaryOAuthWriteAuthority(serverName, authStorageOptions);
+    const authority = () => {
+        lifecycle();
+        checkClear?.();
+        checkRegistration();
+    };
+    authority();
+    const checkReplacementOwner = () => {
+        if (!registrationRetry && runtimeState.pendingAuthentications.get(authKey)?.replacingRegistration) {
+            throw new Error("OAuth registration retry is already in progress in Pi");
+        }
+    };
+    checkReplacementOwner();
     const explainRejection = (error) => {
         throw error instanceof RegistrationRejectedError ? explainRegistrationRejection(error, serverUrl) : error;
     };
@@ -466,6 +480,8 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
         await clearPendingAuthAndReleaseIfIdle(runtime, serverName, undefined, authStorageOptions);
     }
     else if (existingPendingAuth?.serverUrl === serverUrl) {
+        if (registrationRetry)
+            throw new Error("A newer OAuth sign-in is already pending");
         if (existingPendingAuth.basicSlot !== config.basicEnrollment?.cohort)
             throw new Error("A different OAuth enrollment is already pending");
         existingPendingAuth.authority();
@@ -516,13 +532,16 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
         onRedirect: async (url) => {
             capturedUrl = url;
         },
-    }, authStorageOptions, runtime.signal, oauthState, authority);
+    }, authStorageOptions, registrationRetry ? signal : runtime.signal, oauthState, authority);
     if (enrollmentConsentRequired)
         authProvider.requestEnrollmentConsent();
     try {
         const storedAuth = await getAuthForUrl(serverName, serverUrl, authStorageOptions);
         authority();
-        if (storedAuth?.clientInfo && !config.clientId) {
+        if (registrationRetry) {
+            authProvider.retryDynamicRegistration(registrationRetry);
+        }
+        else if (storedAuth?.clientInfo && !config.clientId) {
             if (storedAuth.tokens) {
                 const redirectUris = storedAuth.clientInfo.redirectUris;
                 const redirectUriMatches = Array.isArray(redirectUris)
@@ -547,6 +566,7 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
         authProvider.setAuthFetch(fetchFn);
         const discovery = applyOAuthConfig(await probeAuthDiscovery(serverUrl, definition, signal), config);
         authority();
+        checkReplacementOwner();
         throwIfAborted(signal);
         const result = await abortable(runSdkAuth(authProvider, { serverUrl, ...discovery, fetchFn: authProvider.getAuthFetch() }).catch(explainRejection), signal);
         authority();
@@ -562,7 +582,18 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
         if (!capturedUrl) {
             throw new UnauthorizedError("OAuth authorization URL was not provided");
         }
+        const normalizedAuth = getAuthForUrl(serverName, serverUrl, authStorageOptions);
+        const savedClient = normalizedAuth?.clientInfo;
+        const reusedDynamicClient = !registrationRetry && !config.clientId && !config.clientMetadataUrl
+            && !config.basicEnrollment && !config.codingEnrollment && savedClient && !savedClient.configPreRegistered
+            && savedClient.clientId === storedAuth?.clientInfo?.clientId && Array.isArray(savedClient.redirectUris)
+            && savedClient.clientId === capturedUrl.searchParams.get("client_id")
+            && (await authProvider.discoveryState())?.authorizationServerMetadata?.registration_endpoint
+            ? structuredClone({ clientInfo: savedClient, tokens: normalizedAuth?.tokens })
+            : undefined;
         await setPendingAuth(runtime, serverName, {
+            ...(reusedDynamicClient ? { registrationRetry: reusedDynamicClient } : {}),
+            ...(registrationRetry ? { replacement: true } : {}),
             basicSlot: config.basicEnrollment?.cohort,
             serverName,
             authProvider,
@@ -574,7 +605,7 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
             getHeaders,
             authStorageOptions,
             authority,
-        }, oauthState, signal, generation);
+        }, oauthState, signal, generation, checkReplacementOwner);
         authority();
         return { authorizationUrl: capturedUrl.toString() };
     }
@@ -589,11 +620,13 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
         throw error;
     }
 }
-async function setPendingAuth(runtime, serverName, pendingAuth, oauthState, signal, generation = getRuntimeState(runtime).generation) {
+async function setPendingAuth(runtime, serverName, pendingAuth, oauthState, signal, generation, checkReplacementOwner) {
     const state = getRuntimeState(runtime);
     const key = getPendingAuthKey(serverName, pendingAuth.authStorageOptions);
     pendingAuth.authority();
+    checkReplacementOwner();
     await clearPendingAuth(runtime, serverName, undefined, pendingAuth.authStorageOptions);
+    checkReplacementOwner();
     pendingAuth.authority();
     throwIfAborted(signal);
     if (generation !== state.generation)
@@ -717,17 +750,17 @@ export function parseAuthorizationRedirectInput(input, expectedState) {
     }
     const params = getSearchParamsFromInput(trimmed);
     if (params) {
-        const error = params.get("error");
-        if (error) {
-            const description = params.get("error_description");
-            throw new Error(description ? `${error}: ${description}` : error);
-        }
         const state = params.get("state");
         if (expectedState && !state) {
             throw new Error("OAuth state missing from redirect URL");
         }
         if (expectedState && state !== expectedState) {
             throw new Error("OAuth state mismatch - potential CSRF attack");
+        }
+        const error = params.get("error");
+        if (error) {
+            const description = params.get("error_description");
+            throw new Error(description ? `${error}: ${description}` : error);
         }
         const code = params.get("code");
         if (code) {
@@ -747,6 +780,18 @@ export function parseAuthorizationRedirectInput(input, expectedState) {
 export function parseAuthorizationCodeInput(input, expectedState) {
     return parseAuthorizationRedirectInput(input, expectedState).code;
 }
+function validatePastedCallback(callback, authorizationUrl) {
+    const redirectUri = new URL(authorizationUrl).searchParams.get("redirect_uri");
+    if (!redirectUri)
+        return;
+    const expected = new URL(redirectUri);
+    if (callback.origin !== expected.origin || callback.pathname !== expected.pathname || callback.username || callback.password
+        || [...expected.searchParams].some(([key, value]) => !callback.searchParams.has(key, value))) {
+        throw new Error("OAuth callback URL does not match the configured redirect URI");
+    }
+}
+class OAuthCompletionInProgress extends Error {
+}
 function waitForManualCompletionCancellation(signal) {
     return new Promise((_, reject) => {
         const rejectFromSignal = () => {
@@ -763,7 +808,7 @@ function waitForManualCompletionCancellation(signal) {
  * Wait for either the localhost callback or a manually pasted redirect URL.
  * The manual input prompt is dismissed as soon as either path finishes.
  */
-export async function waitForAuthorizationResponse(callbackPromise, authorizationUrl, expectedState, onAuthorizationInput, signal) {
+export async function waitForAuthorizationResponse(callbackPromise, authorizationUrl, expectedState, onAuthorizationInput, signal, canRetryRegistration) {
     if (!onAuthorizationInput) {
         return {
             input: await abortable(callbackPromise, signal),
@@ -772,22 +817,29 @@ export async function waitForAuthorizationResponse(callbackPromise, authorizatio
     }
     const inputController = new AbortController();
     try {
+        const inputPromise = canRetryRegistration
+            ? onAuthorizationInput(authorizationUrl, inputController.signal, true)
+            : onAuthorizationInput(authorizationUrl, inputController.signal);
         const response = await abortable(Promise.race([
             callbackPromise.then((input) => ({ input, source: "callback" })),
-            onAuthorizationInput(authorizationUrl, inputController.signal).then((input) => ({
+            inputPromise.then((input) => ({
                 input,
                 source: "manual",
             })),
         ]), signal);
         if (response.source === "callback")
             return response;
-        if (!response.input?.trim())
+        const input = response.input?.trim();
+        if (!input)
             throw new Error("OAuth authentication cancelled");
-        if (!getSearchParamsFromInput(response.input.trim())) {
+        if (canRetryRegistration && input === "retry")
+            return { source: "retry-registration" };
+        const callback = URL.canParse(input) ? new URL(input) : undefined;
+        if (!callback)
             throw new Error("Paste the full OAuth callback URL, including its code and state parameters");
-        }
+        validatePastedCallback(callback, authorizationUrl);
         return {
-            input: parseAuthorizationRedirectInput(response.input, expectedState),
+            input: parseAuthorizationRedirectInput(input, expectedState),
             source: "manual",
         };
     }
@@ -808,9 +860,16 @@ export async function completeAuthFromInput(serverName, input, options = {}) {
     const oauthState = runtimeState.pendingAuthStates.get(key);
     const pendingAuth = runtimeState.pendingAuths.get(key);
     throwIfAborted(signal);
-    if (pendingAuth?.manualRedirect && !getSearchParamsFromInput(input.trim())) {
+    const trimmed = input.trim();
+    const fullUrl = URL.canParse(trimmed);
+    if (pendingAuth?.replacement)
+        throw new Error("Complete the OAuth registration retry in the Pi prompt");
+    if ((pendingAuth?.manualRedirect && !getSearchParamsFromInput(trimmed))
+        || (!fullUrl && trimmed.indexOf("?") > 0)) {
         throw new Error("Paste the full OAuth callback URL, including its code and state parameters");
     }
+    if (pendingAuth && fullUrl)
+        validatePastedCallback(new URL(trimmed), pendingAuth.authorizationUrl);
     const parsed = parseAuthorizationRedirectInput(input, oauthState);
     return completeAuth(serverName, parsed, options);
 }
@@ -818,6 +877,9 @@ export async function completeAuthFromInput(serverName, input, options = {}) {
  * Complete OAuth authentication with the authorization code.
  */
 export async function completeAuth(serverName, authorizationCode, options = {}) {
+    return completePendingAuth(serverName, authorizationCode, options);
+}
+async function completePendingAuth(serverName, authorizationCode, options, owner) {
     const runtime = getRuntime(options);
     const runtimeState = getRuntimeState(runtime);
     const { code, iss } = typeof authorizationCode === "string"
@@ -832,9 +894,17 @@ export async function completeAuth(serverName, authorizationCode, options = {}) 
     if (!pendingAuth) {
         throw new Error(`No pending OAuth flow for server: ${serverName}`);
     }
+    if (owner && owner !== pendingAuth)
+        throw new Error("OAuth authorization is no longer pending");
+    if (pendingAuth.replacement && owner !== pendingAuth) {
+        throw new Error("Complete the OAuth registration retry in the Pi prompt");
+    }
     pendingAuth.authority();
     const oauthState = runtimeState.pendingAuthStates.get(key);
     throwIfAborted(signal);
+    if (pendingAuth.completing)
+        throw new OAuthCompletionInProgress("OAuth callback exchange is already in progress");
+    pendingAuth.completing = true;
     let keepPendingForRetry = false;
     let caughtError;
     let failed = false;
@@ -872,7 +942,10 @@ export async function completeAuth(serverName, authorizationCode, options = {}) 
         failed = true;
         caughtError = error;
     }
-    if (!keepPendingForRetry) {
+    if (keepPendingForRetry) {
+        delete pendingAuth.completing;
+    }
+    else {
         try {
             await clearPendingAuthAndReleaseIfIdle(runtime, serverName, oauthState, authStorageOptions);
         }
@@ -906,20 +979,43 @@ export async function authenticate(serverName, serverUrl, definition, options = 
     const runtimeState = getRuntimeState(runtime);
     const signal = combineAbortSignals(runtime.signal, options.signal);
     throwIfAborted(signal);
-    const authKey = JSON.stringify([serverName, serverUrl, getAuthStorageIdentity(authStorageOptions)]);
+    const authKey = getPendingAuthKey(serverName, authStorageOptions);
     const basicSlot = definition?.oauth ? definition.oauth.basicEnrollment?.cohort : undefined;
     const inFlight = runtimeState.pendingAuthentications.get(authKey);
     if (inFlight && hasOAuthAuthority(inFlight.authority)) {
-        if (inFlight.basicSlot !== basicSlot)
-            throw new Error("A different OAuth enrollment is already pending");
+        if (inFlight.serverUrl !== serverUrl || inFlight.basicSlot !== basicSlot) {
+            throw new Error("A different OAuth authorization is already pending");
+        }
+        if (!options.onAuthorizationInput && inFlight.interactive) {
+            throw new Error("Interactive OAuth is in progress in Pi; retry the request explicitly after sign-in");
+        }
+        const currentAuth = runtimeState.pendingAuths.get(getPendingAuthKey(serverName, authStorageOptions));
+        if (options.onAuthorizationInput && inFlight.backgroundWait && !currentAuth?.completing) {
+            const reason = new DOMException("Sign-in moved to the Pi prompt", "AbortError");
+            const waiter = inFlight.backgroundWait;
+            delete inFlight.backgroundWait;
+            waiter.abort(reason);
+            try {
+                return await inFlight.promise;
+            }
+            catch (error) {
+                if (error !== reason)
+                    throw error;
+            }
+            authority();
+            throwIfAborted(signal);
+            return authenticate(serverName, serverUrl, definition, options);
+        }
         return inFlight.promise;
     }
-    const operation = (async () => {
+    const backgroundWait = options.onAuthorizationInput ? undefined : new AbortController();
+    let finishReplacement;
+    const attempt = async (registrationRetry) => {
         const { authorizationUrl } = await startAuth(serverName, serverUrl, definition, {
             ...options,
             ...(signal ? { signal } : {}),
             runtime,
-        }, authority);
+        }, authority, registrationRetry);
         authority();
         if (!authorizationUrl) {
             return "authenticated";
@@ -947,38 +1043,59 @@ export async function authenticate(serverName, serverUrl, definition, options = 
                 ? waitForManualCompletionCancellation(pendingAuth.manualCompletionController.signal)
                 : waitForCallback(oauthState);
             void callbackPromise.catch(() => { });
+            if (!pendingAuth.registrationRetry)
+                delete pendingAuthentication.backgroundWait;
+            const waitSignal = combineAbortSignals(signal, pendingAuth.registrationRetry ? backgroundWait?.signal : undefined);
+            throwIfAborted(waitSignal);
             // Open browser. Always surface the URL first so remote/headless users can copy it
             // even when the OS browser handoff is unavailable or invisible.
             if (options.onAuthorizationUrl) {
-                await abortable(Promise.resolve(options.onAuthorizationUrl(authorizationUrl)), signal);
+                await abortable(Promise.resolve(options.onAuthorizationUrl(authorizationUrl)), waitSignal);
             }
             else {
                 console.log(`MCP Auth: Open this URL to authenticate ${serverName}:\n${authorizationUrl}`);
             }
             if (options.openAuthorizationUrl) {
                 try {
-                    await abortable(Promise.resolve(options.openAuthorizationUrl(authorizationUrl)), signal);
+                    await abortable(Promise.resolve(options.openAuthorizationUrl(authorizationUrl)), waitSignal);
                 }
                 catch (error) {
-                    if (isAbortError(error, signal))
+                    if (isAbortError(error, waitSignal))
                         throw error;
                     console.warn(`MCP Auth: Failed to open browser for ${serverName}; waiting for manual callback`, { error });
                 }
             }
-            const authorizationResponse = await waitForAuthorizationResponse(callbackPromise, authorizationUrl, oauthState, options.onAuthorizationInput, signal);
+            const authorizationResponse = await waitForAuthorizationResponse(callbackPromise, authorizationUrl, oauthState, options.onAuthorizationInput, waitSignal, !registrationRetry && pendingAuth.registrationRetry ? true : undefined).finally(() => { delete pendingAuthentication.backgroundWait; });
+            if (authorizationResponse.source === "retry-registration") {
+                if (registrationRetry || !pendingAuth.registrationRetry)
+                    throw new Error("OAuth registration retry is not available");
+                if (pendingAuth.completing || runtimeState.pendingAuths.get(authKey) !== pendingAuth) {
+                    throw new OAuthCompletionInProgress("The original OAuth attempt is already completing or has ended");
+                }
+                pendingAuth.authority();
+                throwIfAborted(signal);
+                pendingAuthentication.replacingRegistration = true;
+                finishReplacement = beginOAuthRegistrationReplacement(serverName, authStorageOptions);
+                await clearPendingAuthAndReleaseIfIdle(runtime, serverName, oauthState, authStorageOptions);
+                authority();
+                throwIfAborted(signal);
+                return attempt(pendingAuth.registrationRetry);
+            }
             if (authorizationResponse.source === "manual") {
                 cancelPendingCallback(oauthState);
             }
             // The callback server accepted only the flow-local reserved state. Manual
             // input is checked against the same state before token exchange.
             throwIfAborted(signal);
-            return await completeAuth(serverName, authorizationResponse.input, {
+            return await completePendingAuth(serverName, authorizationResponse.input, {
                 ...options,
                 ...(signal ? { signal } : {}),
                 runtime,
-            });
+            }, pendingAuth);
         }
         catch (error) {
+            if (error instanceof OAuthCompletionInProgress)
+                throw error;
             if (oauthState)
                 cancelPendingCallback(oauthState);
             try {
@@ -989,8 +1106,12 @@ export async function authenticate(serverName, serverUrl, definition, options = 
             }
             throw error;
         }
-    })();
-    const pendingAuthentication = { basicSlot, promise: operation, authority };
+    };
+    const operation = attempt();
+    const pendingAuthentication = {
+        basicSlot, promise: operation, authority, serverUrl, interactive: Boolean(options.onAuthorizationInput),
+        ...(backgroundWait ? { backgroundWait } : {}),
+    };
     runtimeState.pendingAuthentications.set(authKey, pendingAuthentication);
     try {
         const result = await operation;
@@ -998,6 +1119,7 @@ export async function authenticate(serverName, serverUrl, definition, options = 
         return result;
     }
     finally {
+        finishReplacement?.();
         if (runtimeState.pendingAuthentications.get(authKey) === pendingAuthentication) {
             runtimeState.pendingAuthentications.delete(authKey);
         }
