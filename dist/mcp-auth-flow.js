@@ -445,8 +445,9 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
         }
     }
     if (config.grantType === "client_credentials") {
-        const storedAuth = await getAuthForUrl(serverName, serverUrl, authStorageOptions);
         authority();
+        invalidateAuthEntryCache(serverName, authStorageOptions);
+        const storedAuth = getAuthForUrl(serverName, serverUrl, authStorageOptions);
         if (storedAuth?.clientInfo && !storedAuth.tokens && !config.clientId) {
             clearClientInfo(serverName, authStorageOptions);
             clearCodeVerifier(serverName, authStorageOptions);
@@ -516,10 +517,7 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
         catch (error) {
             releaseCallbackServer(oauthState);
             try {
-                await cleanupAndReleaseCallbackServerIfIdle(() => {
-                    if (hasOAuthAuthority(authority))
-                        clearOAuthState(serverName, authStorageOptions);
-                });
+                await stopCallbackServerIfIdle();
             }
             catch (cleanupError) {
                 throw new AggregateError([error, cleanupError], "OAuth startup cleanup failed");
@@ -537,8 +535,9 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
     if (enrollmentConsentRequired)
         authProvider.requestEnrollmentConsent();
     try {
-        const storedAuth = await getAuthForUrl(serverName, serverUrl, authStorageOptions);
         authority();
+        invalidateAuthEntryCache(serverName, authStorageOptions);
+        const storedAuth = getAuthForUrl(serverName, serverUrl, authStorageOptions);
         if (registrationRetry) {
             authProvider.retryDynamicRegistration(registrationRetry);
         }
@@ -558,7 +557,7 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
             else {
                 clearClientInfo(serverName, authStorageOptions);
                 clearCodeVerifier(serverName, authStorageOptions);
-                await clearOAuthState(serverName, authStorageOptions);
+                clearOAuthState(serverName, authStorageOptions);
             }
         }
         throwIfAborted(signal);
@@ -575,7 +574,6 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
         if (result === "AUTHORIZED") {
             authProvider.deactivate();
             releaseCallbackServer(oauthState);
-            clearOAuthState(serverName, authStorageOptions);
             await stopCallbackServerIfIdle();
             authority();
             return { authorizationUrl: "" };
@@ -658,6 +656,7 @@ async function clearPendingAuth(runtime, serverName, oauthState, fallbackStorage
         if (!pendingState)
             cancelPendingCallback(stateToRelease);
         if (pendingAuth && hasOAuthAuthority(pendingAuth.authority)) {
+            invalidateAuthEntryCache(serverName, authStorageOptions);
             const storedState = getOAuthState(serverName, authStorageOptions);
             if (storedState === stateToRelease)
                 clearOAuthState(serverName, authStorageOptions);

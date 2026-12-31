@@ -95,6 +95,7 @@ export declare class McpOAuthProvider implements OAuthClientProvider {
     /** Retry consent without changing the saved client/token pair until consent succeeds. */
     retryDynamicRegistration(previous: DynamicRegistrationRetry): void;
     private assertReplacementPair;
+    private assertRegistrationSlot;
     /** Explicit interactive sign-in only; never serve an old bearer to the SDK. */
     requestEnrollmentConsent(): void;
     runPendingCodingCall<T>(call: () => Promise<T>, options: CodingWaitOptions): Promise<T>;

@@ -384,6 +384,13 @@ export class McpOAuthProvider {
         }
         return entry;
     }
+    assertRegistrationSlot(previous) {
+        invalidateAuthEntryCache(this.serverName, this.storageOptions);
+        const current = registrationSlot(getAuthEntry(this.serverName, this.storageOptions));
+        if (!isDeepStrictEqual(current, previous)) {
+            throw new Error("Saved OAuth credentials changed during sign-in. Start a new sign-in from Pi.");
+        }
+    }
     /** Explicit interactive sign-in only; never serve an old bearer to the SDK. */
     requestEnrollmentConsent() {
         this.throwIfInactive();
@@ -526,6 +533,7 @@ export class McpOAuthProvider {
             if (issuer && (storedClient?.issuer !== issuer || storedClient.configPreRegistered !== true)) {
                 this.throwIfInactive();
                 this.assertOrdinaryWrite();
+                this.assertRegistrationSlot(this.registrationInput);
                 updateClientInfo(this.serverName, { clientId: this.config.clientId, issuer, configPreRegistered: true }, this.serverUrl, this.storageOptions);
             }
             const clientSecret = this.config.clientSecret?.startsWith("!")
@@ -588,11 +596,12 @@ export class McpOAuthProvider {
                 return undefined;
             }
             if (issuer && clientInfo.issuer === undefined) {
-                clientInfo.issuer = issuer;
-                this.flowClientInfo = clientInfo;
                 this.throwIfInactive();
                 this.assertOrdinaryWrite();
+                this.assertRegistrationSlot(this.registrationInput);
+                clientInfo.issuer = issuer;
                 updateClientInfo(this.serverName, clientInfo, this.serverUrl, this.storageOptions);
+                this.flowClientInfo = clientInfo;
             }
             // Keep a stale dynamic registration available for its refresh attempt,
             // but suppress it if that attempt invalidates the token and auth falls
@@ -629,6 +638,8 @@ export class McpOAuthProvider {
         this.throwIfInactive();
         if (!this.registrationRetry)
             this.assertOrdinaryWrite();
+        if (!this.registrationRetry && this.registrationInput)
+            this.assertRegistrationSlot(this.registrationInput);
         const issuer = this.discoveredIssuer ?? info.issuer;
         if (this.config.clientId && info.client_id === this.config.clientId) {
             updateClientInfo(this.serverName, {
@@ -637,14 +648,6 @@ export class McpOAuthProvider {
                 configPreRegistered: true,
             }, this.serverUrl, this.storageOptions);
             return;
-        }
-        // Compare the actual slot that updateClientInfo will rewrite, even across a URL change.
-        if (!this.registrationRetry && this.registrationInput) {
-            invalidateAuthEntryCache(this.serverName, this.storageOptions);
-            const current = registrationSlot(getAuthEntry(this.serverName, this.storageOptions));
-            if (!isDeepStrictEqual(current, this.registrationInput)) {
-                throw new Error("Saved OAuth credentials changed during sign-in. Start a new sign-in from Pi.");
-            }
         }
         const redirectUris = ("redirect_uris" in info ? info.redirect_uris : undefined)
             ?? (this.redirectUrl ? [this.redirectUrl] : undefined);
@@ -702,7 +705,7 @@ export class McpOAuthProvider {
             invalidateAuthEntryCache(this.serverName, this.storageOptions);
         }
         // Use getAuthForUrl to validate tokens are for the current server URL.
-        const entry = await getAuthForUrl(this.serverName, this.serverUrl, this.storageOptions);
+        const entry = getAuthForUrl(this.serverName, this.serverUrl, this.storageOptions);
         this.throwIfInactive();
         if (!entry?.tokens || entry.tokens.basicEnrollmentSlot !== undefined || entry.tokens.accessToken === this.invalidatedAccessToken)
             return undefined;
@@ -710,9 +713,10 @@ export class McpOAuthProvider {
         const issuer = this.discoveredIssuer;
         this.assertStoredIssuerBindings(entry, issuer);
         if (issuer && entry.tokens.issuer === undefined) {
-            entry.tokens.issuer = issuer;
             this.throwIfInactive();
             this.assertOrdinaryWrite();
+            this.assertRegistrationSlot(registrationSlot(entry));
+            entry.tokens.issuer = issuer;
             updateTokens(this.serverName, entry.tokens, this.serverUrl, this.storageOptions);
         }
         if (ctx !== undefined) {
@@ -971,7 +975,8 @@ export class McpOAuthProvider {
             return;
         }
         const grant = params.get("grant_type");
-        if (!this.registrationRetry && (grant === "authorization_code" || grant === "refresh_token")) {
+        if (!this.registrationRetry && (grant === "authorization_code" || grant === "refresh_token"
+            || (grant === "client_credentials" && !this.config.clientId && clientInfo.client_id !== this.clientMetadataUrl))) {
             this.assertOrdinaryWrite();
             const entry = getAuthForUrl(this.serverName, this.serverUrl, this.storageOptions);
             const registered = entry?.clientInfo;

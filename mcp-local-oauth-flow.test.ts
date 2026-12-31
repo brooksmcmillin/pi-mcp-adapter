@@ -841,7 +841,7 @@ describe("local OAuth authorization-code flow", () => {
       assert.strictEqual(registrationRedirectUris.length, registrations + 1)
     })
 
-    for (const order of ["same URL", "changed URL", "unchanged slot"] as const) it(`guards an ordinary DCR response across processes (${order})`, async () => {
+    for (const order of ["same URL", "changed URL", "unchanged slot", "client issuer", "token issuer", "ordinary startup", "client credentials startup", "client credentials grant"] as const) it(`protects a credential slot across processes (${order})`, async () => {
       const name = `${serverName}-external-dcr`
       const directory = await mkdtemp(join(tmpdir(), "pi-mcp-retry-"))
       const storage = { credentialStore: "encrypted-file" as const }
@@ -857,9 +857,13 @@ describe("local OAuth authorization-code flow", () => {
         return [key, original] as const
       })
       try {
-        updateClientInfo(name, { clientId: "lost-registration", issuer: origin, redirectUris: [redirectUri] }, serverUrl, storage)
-        updateTokens(name, { accessToken: "previous-bearer", issuer: origin }, serverUrl, storage)
-        const oldUrl = order === "same URL" ? serverUrl : `${serverUrl}?previous=1`
+        const backfill = order === "client issuer" || order === "token issuer"
+        const startup = order.endsWith("startup")
+        const delayedGrant = order === "client credentials grant"
+        const issuer = backfill ? {} : { issuer: origin }
+        updateClientInfo(name, { clientId: "lost-registration", ...issuer, redirectUris: [redirectUri] }, serverUrl, storage)
+        if (!startup) updateTokens(name, { accessToken: "previous-bearer", ...issuer }, serverUrl, storage)
+        const oldUrl = order === "same URL" || backfill || startup || delayedGrant ? serverUrl : `${serverUrl}?previous=1`
         let notifyRegistration!: () => void
         let release!: () => void
         const started = new Promise<void>(resolve => { notifyRegistration = resolve })
@@ -871,20 +875,40 @@ describe("local OAuth authorization-code flow", () => {
         }
         const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
           import { McpOAuthProvider } from ${JSON.stringify(new URL("./mcp-oauth-provider.ts", import.meta.url).href)};
-          const [name, url, endpoint, unchanged] = process.argv.slice(1);
+          import { startAuth } from ${JSON.stringify(new URL("./mcp-auth-flow.ts", import.meta.url).href)};
+          const [name, url, endpoint, mode, redirectUri] = process.argv.slice(1);
           const stale = new McpOAuthProvider(name, url, {}, { onRedirect() {} }, { credentialStore: "encrypted-file" });
+          const backfill = mode.endsWith("issuer");
           await stale.clientInformation();
           const response = await fetch(endpoint, { method: "POST", body: JSON.stringify({ redirect_uris: ["https://old.example.test/cb"] }) });
           if (response.status !== 201) throw new Error("Expected DCR response");
           const info = await response.json();
-          try {
-            await stale.saveClientInformation(info);
-            if (unchanged !== "true") process.exitCode = 2;
+          if (mode.endsWith("startup") || mode.endsWith("grant")) {
+            try {
+              await startAuth(name, url, { auth: "oauth", oauth: {
+                redirectUri, ...(mode.startsWith("client credentials") ? { grantType: "client_credentials" } : {}),
+              } }, { authStorageOptions: { credentialStore: "encrypted-file" } });
+              if (mode.endsWith("grant")) process.exitCode = 2;
+            } catch (error) {
+              if (!mode.endsWith("grant") || !error.message.includes("OAuth client changed during token exchange")) throw error;
+            }
+          } else try {
+            if (!backfill) await stale.saveClientInformation(info);
+            else {
+              await stale.saveDiscoveryState({ authorizationServerUrl: new URL(url).origin });
+              if (mode === "client issuer") await stale.clientInformation();
+              else await stale.tokens();
+            }
+            if (mode !== "unchanged slot") process.exitCode = 2;
           } catch (error) {
-            if (unchanged === "true" || !error.message.includes("Saved OAuth credentials changed")) throw error;
+            if (mode === "unchanged slot" || !error.message.includes("Saved OAuth credentials changed")) throw error;
           }
-        `, name, oldUrl, `${origin}/register`, String(order === "unchanged slot")], { stdio: ["ignore", "ignore", "inherit"], timeout: 20_000 })
+        `, name, oldUrl, `${origin}/register`, order, redirectUri], {
+          env: { ...process.env, PI_MCP_ADAPTER_DISABLE_AUTH_CACHE: backfill || startup || delayedGrant ? "0" : process.env.PI_MCP_ADAPTER_DISABLE_AUTH_CACHE },
+          stdio: ["ignore", "ignore", "inherit"], timeout: 20_000,
+        })
         const exited = once(child, "close")
+        let releaseGrant: (() => void) | undefined
         try {
           assert.strictEqual(await Promise.race([started, exited]), undefined)
           if (order === "unchanged slot") {
@@ -895,7 +919,21 @@ describe("local OAuth authorization-code flow", () => {
             assert.strictEqual(getAuthForUrl(name, serverUrl, storage), undefined)
             return
           }
-          assert.strictEqual(await authenticate(name, serverUrl, { ...definition, url: serverUrl }, {
+          if (delayedGrant) {
+            const heldGrant = new Promise<void>(resolve => { releaseGrant = resolve })
+            const dispatched = new Promise<URLSearchParams>(resolve => {
+              holdTokenResponse = params => { resolve(params); return heldGrant }
+            })
+            release()
+            const grant = await Promise.race([dispatched, exited])
+            assert.ok(grant instanceof URLSearchParams)
+            assert.strictEqual(grant.get("grant_type"), "client_credentials")
+            assert.strictEqual(grant.get("client_id"), "lost-registration")
+          }
+          if (startup || delayedGrant) {
+            updateClientInfo(name, { clientId: "new-dynamic-client", issuer: origin, redirectUris: [redirectUri] }, serverUrl, storage)
+            updateTokens(name, { accessToken: "replacement-bearer", issuer: origin }, serverUrl, storage)
+          } else assert.strictEqual(await authenticate(name, serverUrl, { ...definition, url: serverUrl }, {
             authStorageOptions: storage,
             onAuthorizationUrl() {},
             onAuthorizationInput: async (url, _signal, canRetryRegistration) => canRetryRegistration ? "retry"
@@ -904,12 +942,29 @@ describe("local OAuth authorization-code flow", () => {
           const replacement = getAuthForUrl(name, serverUrl, storage)
           assert.strictEqual(replacement?.clientInfo?.clientId, "new-dynamic-client")
           assert.ok(replacement?.tokens?.accessToken)
+          let beforeGrant: ReturnType<typeof getAuthForUrl>
+          if (order === "client credentials startup") {
+            holdTokenResponse = async () => {
+              invalidateAuthEntryCache(name, storage)
+              beforeGrant = getAuthForUrl(name, serverUrl, storage)
+            }
+          }
+          releaseGrant?.()
           release()
           assert.deepStrictEqual(await exited, [0, null])
           invalidateAuthEntryCache(name, storage)
-          assert.deepStrictEqual(getAuthForUrl(name, serverUrl, storage), replacement)
+          const persisted = getAuthForUrl(name, serverUrl, storage)
+          if (order === "client credentials startup") {
+            assert.deepStrictEqual(beforeGrant, replacement)
+            assert.deepStrictEqual(persisted?.clientInfo, replacement?.clientInfo)
+            assert.strictEqual(persisted?.tokens?.accessToken, "example-access-token")
+          } else {
+            assert.deepStrictEqual(persisted, replacement)
+          }
         } finally {
+          holdTokenResponse = undefined
           duringRegistration = undefined
+          releaseGrant?.()
           release()
           await exited
         }
