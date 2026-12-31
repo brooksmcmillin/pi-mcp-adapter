@@ -4,7 +4,7 @@
  * High-level OAuth flow management using the MCP SDK's built-in auth functions.
  */
 import { RegistrationRejectedError } from "@modelcontextprotocol/client";
-import { type McpOAuthConfig } from "./mcp-oauth-provider.ts";
+import { type DynamicRegistrationRetry, type McpOAuthConfig } from "./mcp-oauth-provider.ts";
 import { type AuthStorageOptions, type OAuthAuthority, type StoredTokens } from "./mcp-auth.ts";
 import { type ServerEntry } from "./types.ts";
 import { type DeviceAuthOptions } from "./mcp-device-auth.ts";
@@ -15,11 +15,14 @@ export interface McpOAuthRuntime {
 }
 export interface AuthenticateOptions {
     firstBasicEnrollmentOnly?: boolean;
+    allowRegistrationRetry?: boolean;
     onDeviceAuthorization?: DeviceAuthOptions["onDeviceAuthorization"];
     onAuthorizationUrl?: (authorizationUrl: string) => void | Promise<void>;
     /** Opens the authorization URL in a browser; without it the URL is only surfaced. */
     openAuthorizationUrl?: (authorizationUrl: string) => void | Promise<void>;
-    onAuthorizationInput?: (authorizationUrl: string, signal: AbortSignal) => Promise<string | undefined>;
+    /** Invoked only after an interactive retry acquires the registration slot. */
+    onRegistrationRetryStart?: () => void;
+    onAuthorizationInput?: (authorizationUrl: string, signal: AbortSignal, canRetryRegistration?: true) => Promise<string | undefined>;
     authStorageOptions?: AuthStorageOptions;
     signal?: AbortSignal;
     runtime?: McpOAuthRuntime;
@@ -37,7 +40,7 @@ export declare function explainRegistrationRejection(error: RegistrationRejected
  * Start OAuth authentication flow for a server.
  * Returns the authorization URL when browser authorization is required.
  */
-export declare function startAuth(serverName: string, serverUrl: string, definition?: ServerEntry, options?: AuthenticateOptions, operationAuthority?: OAuthAuthority): Promise<{
+export declare function startAuth(serverName: string, serverUrl: string, definition?: ServerEntry, options?: AuthenticateOptions, operationAuthority?: OAuthAuthority, registrationRetry?: DynamicRegistrationRetry): Promise<{
     authorizationUrl: string;
 }>;
 /** Authorization code plus the optional RFC 9207 `iss` callback parameter. */
@@ -59,12 +62,14 @@ export declare function parseAuthorizationCodeInput(input: string, expectedState
 type AuthorizationResponse = {
     input: AuthorizationCodeInput;
     source: "callback" | "manual";
+} | {
+    source: "retry-registration";
 };
 /**
  * Wait for either the localhost callback or a manually pasted redirect URL.
  * The manual input prompt is dismissed as soon as either path finishes.
  */
-export declare function waitForAuthorizationResponse(callbackPromise: Promise<AuthorizationCodeInput>, authorizationUrl: string, expectedState: string, onAuthorizationInput?: AuthenticateOptions["onAuthorizationInput"], signal?: AbortSignal): Promise<AuthorizationResponse>;
+export declare function waitForAuthorizationResponse(callbackPromise: Promise<AuthorizationCodeInput>, authorizationUrl: string, expectedState: string, onAuthorizationInput?: AuthenticateOptions["onAuthorizationInput"], signal?: AbortSignal, canRetryRegistration?: true): Promise<AuthorizationResponse>;
 /**
  * Complete OAuth authentication from manual user input.
  */

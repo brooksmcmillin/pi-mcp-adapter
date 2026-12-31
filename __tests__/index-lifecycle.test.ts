@@ -2596,6 +2596,13 @@ describe("mcpAdapter session lifecycle", () => {
       "demo",
       "http://localhost:19876/callback?code=abc&state=state",
     );
+    const malformed = await proxyTool.execute("call-3", {
+      action: "auth-complete", server: "demo", args: { redirectUrl: "/callback?code=abc&state=state" },
+    });
+    expect(malformed.details.error).toBe("invalid_redirect_url");
+    expect(mocks.executeAuthComplete).toHaveBeenCalledTimes(1);
+    await proxyTool.execute("call-4", { action: "auth-complete", server: "demo", args: { code: "abc" } });
+    expect(mocks.executeAuthComplete).toHaveBeenLastCalledWith(state, "demo", "abc");
   });
 
   it("rejects an unknown proxy action instead of running another mode", async () => {
@@ -4083,10 +4090,11 @@ describe("mcpAdapter session lifecycle", () => {
     expect(mocks.authenticateServer).not.toHaveBeenCalled();
   });
 
-  it("reconnects after explicit `/mcp-auth <server>` succeeds", async () => {
+  it.each([false, true])("reconnects after explicit `/mcp-auth <server>` succeeds (registration retry: %s)", async retried => {
     const state = createState();
+    const retry = { route: undefined };
     mocks.initializeMcp.mockResolvedValue(state);
-    mocks.authenticateServer.mockResolvedValue({ ok: true });
+    mocks.authenticateServer.mockResolvedValue(retried ? { ok: true, registrationRetry: retry } : { ok: true });
 
     const { api, handlers } = await loadAdapter();
 
@@ -4107,8 +4115,10 @@ describe("mcpAdapter session lifecycle", () => {
       expect.any(AbortSignal),
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
       state.authStorageOptions,
+      { routes: state },
     );
-    expect(mocks.reconnectServer).toHaveBeenCalledWith(state, expect.any(Object), "github");
+    if (retried) expect(mocks.reconnectServer.mock.calls[0]?.[3]).toBe(retry);
+    else expect(mocks.reconnectServer).toHaveBeenCalledWith(state, expect.any(Object), "github");
     expect(mocks.openMcpAuthPanel).not.toHaveBeenCalled();
   });
 
@@ -4136,6 +4146,7 @@ describe("mcpAdapter session lifecycle", () => {
       expect.any(AbortSignal),
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
       state.authStorageOptions,
+      { routes: state },
     );
     expect(mocks.reconnectServer).not.toHaveBeenCalled();
     expect(mocks.openMcpAuthPanel).not.toHaveBeenCalled();

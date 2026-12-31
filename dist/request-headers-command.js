@@ -276,10 +276,11 @@ async function invokeRequestHeadersCommand(config, envelope, signal) {
     });
 }
 /** Wrap fetch so a trusted command can derive headers from the exact request. */
-export function createRequestHeadersCommandFetch(config, delegate = globalThis.fetch) {
+export function createRequestHeadersCommandFetch(config, delegate = globalThis.fetch, beforeDispatch) {
     // Validate static configuration before the first request.
     resolvedCommand(config);
     return async (input, init) => {
+        const checkDispatch = beforeDispatch?.(init);
         const request = new Request(input, init);
         const signal = init?.signal === null
             ? request.signal
@@ -293,6 +294,7 @@ export function createRequestHeadersCommandFetch(config, delegate = globalThis.f
         }, signal);
         const headers = new Headers(request.headers);
         derived.forEach((value, name) => headers.set(name, value));
+        checkDispatch?.();
         return delegate(new URL(request.url), {
             method: request.method,
             headers,

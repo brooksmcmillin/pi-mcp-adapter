@@ -10,7 +10,7 @@ vi.mock("../mcp-auth.ts", async importOriginal => ({
   invalidateAuthEntryCache: authCacheMocks.invalidate,
 }));
 
-import { SessionRecoveryAuthRequiredError, isTerminatedSession, withSessionRecovery } from "../session-recovery.ts";
+import { SessionRecoveryAuthRequiredError, isTerminatedSession, suppressAutomaticRouteRecovery, withSessionRecovery } from "../session-recovery.ts";
 import type { ServerConnection } from "../server-manager.ts";
 import type { McpConfig } from "../types.ts";
 
@@ -120,6 +120,30 @@ describe("withSessionRecovery", () => {
     mcpServers: { demo: { url: "https://example.test/mcp" } },
   };
 
+  it("does not replay a call if an OAuth retry reserves its route while reconnect is pending", async () => {
+    const stale = makeConnection("session-1");
+    const fresh = makeConnection("session-2");
+    const reconnect = Promise.withResolvers<ServerConnection>();
+    const started = Promise.withResolvers<void>();
+    const manager = makeManager({
+      getConnection: () => stale,
+      reconnect: () => {
+        started.resolve();
+        return reconnect.promise;
+      },
+    });
+    const expired = httpError(404, "Session not found");
+    const call = vi.fn().mockRejectedValueOnce(expired).mockResolvedValue("ok");
+    const pending = withSessionRecovery({ manager: manager as never, config }, "demo", call);
+    await started.promise;
+    suppressAutomaticRouteRecovery(stale);
+    reconnect.resolve(fresh);
+
+    await expect(pending).rejects.toBe(expired);
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(manager.publishMetadataChanged).not.toHaveBeenCalled();
+  });
+
   it("transparently recovers: fn is retried exactly once against the fresh connection", async () => {
     const stale = makeConnection("session-1");
     const fresh = makeConnection("session-2");
@@ -140,7 +164,7 @@ describe("withSessionRecovery", () => {
     expect(result).toBe("ok");
     expect(fn).toHaveBeenCalledTimes(2);
     expect(fn).toHaveBeenNthCalledWith(1, stale);
-    expect(fn).toHaveBeenNthCalledWith(2, fresh);
+    expect(fn).toHaveBeenNthCalledWith(2, fresh, expect.any(Function));
     expect(manager.reconnect).toHaveBeenCalledWith("demo", config.mcpServers.demo, stale);
     expect(manager.reconnect).toHaveBeenCalledTimes(1);
     expect(manager.publishMetadataChanged).toHaveBeenCalledWith("demo", fresh, "session-reconnect");
@@ -169,7 +193,7 @@ describe("withSessionRecovery", () => {
     expect(result).toBe("ok");
     expect(fn).toHaveBeenCalledTimes(2);
     expect(fn).toHaveBeenNthCalledWith(1, stale);
-    expect(fn).toHaveBeenNthCalledWith(2, fresh);
+    expect(fn).toHaveBeenNthCalledWith(2, fresh, expect.any(Function));
     expect(manager.reconnect).toHaveBeenCalledWith("demo", config.mcpServers.demo, stale);
     expect(manager.reconnect).toHaveBeenCalledTimes(1);
   });
@@ -240,7 +264,7 @@ describe("withSessionRecovery", () => {
 
     expect(result).toBe("ok");
     expect(onNeedsAuth).toHaveBeenCalledWith("demo");
-    expect(fn).toHaveBeenNthCalledWith(2, authed);
+    expect(fn).toHaveBeenNthCalledWith(2, authed, expect.any(Function));
   });
 
   it("reports auth required when reconnect cannot produce a connected session", async () => {

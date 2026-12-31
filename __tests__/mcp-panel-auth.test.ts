@@ -99,13 +99,15 @@ describe("mcp-panel auth actions", () => {
     panel.dispose();
   });
 
-  it("automatically reconnects after successful OAuth", async () => {
+  it.each([false, true])("reconnects after successful OAuth (registration retry: %s)", async retried => {
     const config: McpConfig = {
       mcpServers: {
         github: { url: "https://api.githubcopilot.com/mcp", auth: "oauth" },
       },
     };
     const callbacks = createCallbacks("needs-auth");
+    const retry = { route: undefined };
+    if (retried) vi.mocked(callbacks.authenticate).mockResolvedValue({ ok: true, registrationRetry: retry });
     const panel = createMcpPanel(config, null, new Map(), callbacks, { requestRender: () => {} }, () => {});
 
     panel.handleInput("\r");
@@ -113,7 +115,8 @@ describe("mcp-panel auth actions", () => {
     await Promise.resolve();
 
     expect(callbacks.authenticate).toHaveBeenCalledWith("github");
-    expect(callbacks.reconnect).toHaveBeenCalledWith("github");
+    if (retried) expect(vi.mocked(callbacks.reconnect).mock.calls[0]?.[1]).toBe(retry);
+    else expect(callbacks.reconnect).toHaveBeenCalledWith("github");
     const output = stripAnsi(panel.render(100).join("\n"));
     expect(output).toContain("OAuth finished for github. Reconnected.");
     expect(output).toContain("connected");

@@ -7,9 +7,10 @@ import {
   type ServerConnection,
 } from "./server-manager.ts";
 import { hasPendingAuth } from "./mcp-auth-flow.ts";
+import { isOAuthRegistrationRetryError } from "./mcp-auth.ts";
 import { logger } from "./logger.ts";
 import { formatTerminalError, parallelLimit, sanitizeTerminalText } from "./utils.ts";
-import { isTerminatedSession } from "./session-recovery.ts";
+import { isAutomaticRouteRecoverySuppressed, isTerminatedSession } from "./session-recovery.ts";
 
 export type ReconnectCallback = (serverName: string) => void | Promise<void>;
 export type ReconnectFailureCallback = (serverName: string, error: unknown) => void;
@@ -30,6 +31,7 @@ interface RetryState {
 
 export class McpLifecycleManager {
   private keepAliveServers = new Map<string, ServerDefinition>();
+  private oauthRecovery = new Map<string, { hold?: { route: ServerConnection | undefined } }>();
   private allServers = new Map<string, ServerDefinition>();
   private serverSettings = new Map<string, { idleTimeout?: number }>();
   private globalIdleTimeout = 10 * 60 * 1000;
@@ -79,7 +81,22 @@ export class McpLifecycleManager {
     if (settings?.idleTimeout !== undefined) this.serverSettings.set(name, settings);
   }
 
+  deferKeepAliveUntilConnected(name: string): void {
+    if (this.keepAliveServers.has(name)) this.oauthRecovery.set(name, { hold: { route: this.manager.getConnection(name) } });
+  }
+
+  acknowledgeConnection(name: string): void {
+    const recovery = this.oauthRecovery.get(name);
+    if (!recovery?.hold) return;
+    const current = this.manager.getConnection(name);
+    if (current?.status === "connected" && current !== recovery.hold.route) {
+      // Release the hold without reauthorizing passes that started before it.
+      delete recovery.hold;
+    }
+  }
+
   unregisterServer(name: string): void {
+    this.oauthRecovery.delete(name);
     this.allServers.delete(name);
     this.keepAliveServers.delete(name);
     this.serverSettings.delete(name);
@@ -169,11 +186,18 @@ export class McpLifecycleManager {
     retrySuperseded = true,
   ): Promise<void> {
     if (isServerDisabled(definition) || this.stopped || signal?.aborted) return;
-    // Fence against unregisterServer racing an in-flight convergence pass.
-    // Identity comparison also rejects stale passes after a same-name
-    // replacement registration, which a name check would wrongly accept.
     if (this.keepAliveServers.get(name) !== definition) return;
     const connection = this.manager.getConnection(name);
+    this.acknowledgeConnection(name);
+    // A pass can lose authority while awaiting a probe or handshake. In that
+    // case neither publish its result nor charge the server a failure/backoff.
+    const recovery = this.oauthRecovery.get(name);
+    // Replacement/unregister still uses the existing handshake cleanup path.
+    const canContinue = (fresh?: ServerConnection) => !this.stopped && !signal?.aborted
+      && (this.keepAliveServers.get(name) !== definition
+        || (this.oauthRecovery.get(name) === recovery && !this.isRecoveryDeferred(name, connection)
+          && (!fresh || !isAutomaticRouteRecoverySuppressed(fresh))));
+    if (!canContinue()) return;
     if (connection?.status === "needs-auth") {
       this.pendingMetadataPublications.delete(name);
       return;
@@ -188,11 +212,11 @@ export class McpLifecycleManager {
       try {
         freshConnection = await this.manager.connect(name, definition, signal);
       } catch (error) {
-        if (this.stopped || signal?.aborted) return;
+        if (!canContinue()) return;
         this.reportConnectionFailure(name, definition, error, "reconnect", this.manager.getConnection(name));
         return;
       }
-      if (this.stopped || signal?.aborted) return;
+      if (!canContinue(freshConnection)) return;
       if (freshConnection.status === "needs-auth") {
         await this.notifyAuthRequired(name, definition, freshConnection);
         return;
@@ -222,7 +246,7 @@ export class McpLifecycleManager {
     try {
       refreshResult = await this.manager.refreshTools(name, connection, signal);
     } catch (error) {
-      if (this.stopped || signal?.aborted) return;
+      if (!canContinue() || this.keepAliveServers.get(name) !== definition) return;
       const current = this.manager.getConnection(name);
       if (current !== connection || connection.status !== "connected") {
         await this.handleSupersededConnection(name, definition, connection, signal, retrySuperseded);
@@ -240,11 +264,11 @@ export class McpLifecycleManager {
       try {
         freshConnection = await this.manager.reconnect(name, definition, connection, signal);
       } catch (reconnectError) {
-        if (this.stopped || signal?.aborted) return;
+        if (!canContinue()) return;
         this.reportConnectionFailure(name, definition, reconnectError, "reconnect", this.manager.getConnection(name));
         return;
       }
-      if (this.stopped || signal?.aborted) return;
+      if (!canContinue(freshConnection)) return;
       if (freshConnection.status === "needs-auth") {
         await this.notifyAuthRequired(name, definition, freshConnection);
         return;
@@ -264,6 +288,7 @@ export class McpLifecycleManager {
       return;
     }
 
+    if (!canContinue() || this.keepAliveServers.get(name) !== definition) return;
     if (refreshResult === "superseded") {
       await this.handleSupersededConnection(name, definition, connection, signal, retrySuperseded);
       return;
@@ -366,7 +391,7 @@ export class McpLifecycleManager {
     action: "refresh" | "reconnect" | "publish",
     connection: ServerConnection | undefined,
   ): void {
-    if (!this.recordRetry(name, definition, connection)) return;
+    if (isOAuthRegistrationRetryError(error) || !this.recordRetry(name, definition, connection)) return;
     this.onReconnectFailure?.(name, error);
     if (isTransientHttpConnectError(error)) return;
     const retry = this.retryStates.get(name);
@@ -385,6 +410,11 @@ export class McpLifecycleManager {
     logger.debug(`MCP: keep-alive tools/list refresh timed out for ${name}; retrying after backoff`);
   }
 
+  private isRecoveryDeferred(name: string, connection: ServerConnection | undefined): boolean {
+    return this.oauthRecovery.get(name)?.hold !== undefined
+      || (connection !== undefined && isAutomaticRouteRecoverySuppressed(connection));
+  }
+
   private recordRetry(
     name: string,
     definition: ServerDefinition,
@@ -392,7 +422,7 @@ export class McpLifecycleManager {
   ): boolean {
     // Do not recreate retry/failure state from a stale convergence pass after
     // disposal or a same-name replacement registration.
-    if (this.keepAliveServers.get(name) !== definition) return false;
+    if (this.keepAliveServers.get(name) !== definition || this.isRecoveryDeferred(name, connection)) return false;
     const previous = this.retryStates.get(name);
     const attempts = (previous?.attempts ?? 0) + 1;
     const delay = Math.min(

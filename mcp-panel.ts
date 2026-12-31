@@ -3,7 +3,7 @@ import { copyToClipboard, type Theme } from "@earendil-works/pi-coding-agent";
 import { createPanelKeys, type PanelKeybindings, type PanelKeys } from "./panel-keys.ts";
 import { createMcpPanelTheme, McpPanelFrame, type McpPanelTheme } from "./mcp-panel-theme.ts";
 import { describeIgnoredSettings, getToolNameCandidates, isServerDisabled, isToolAllowed, resolveToolPrefix } from "./types.ts";
-import type { McpConfig, McpPanelCallbacks, McpPanelResult, ServerEntry, ServerProvenance, ToolPrefix } from "./types.ts";
+import type { McpAuthResult, McpConfig, McpPanelCallbacks, McpPanelResult, ServerEntry, ServerProvenance, ToolPrefix } from "./types.ts";
 import { resourceNameToToolName } from "./resource-tools.ts";
 import { sanitizeTerminalText, stripOscSequences } from "./utils.ts";
 import { isServerCacheValid, type MetadataCache, type ServerCacheEntry, type CachedTool } from "./metadata-cache.ts";
@@ -898,7 +898,7 @@ class McpPanel {
         this.authNotice = `OAuth finished for ${serverName}. Reconnecting...`;
         this.authInFlight = null;
         this.tui.requestRender();
-        this.reconnectServer(server, { afterAuth: true });
+        this.reconnectServer(server, { afterAuth: true, ...(result.registrationRetry ? { retry: result.registrationRetry } : {}) });
         return;
       }
 
@@ -915,13 +915,14 @@ class McpPanel {
     });
   }
 
-  private reconnectServer(server: ServerState, options: { afterAuth?: boolean } = {}): void {
+  private reconnectServer(server: ServerState, options: { afterAuth?: boolean; retry?: McpAuthResult["registrationRetry"] } = {}): void {
     if (server.connectionStatus === "connecting" || server.connectionStatus === "disabled" || server.connectionStatus === "blocked") return;
     const serverName = sanitizeDisplayText(server.name);
     server.connectionStatus = "connecting";
     this.tui.requestRender();
 
-    this.callbacks.reconnect(server.name).then((connected) => {
+    const reconnecting = options.retry ? this.callbacks.reconnect(server.name, options.retry) : this.callbacks.reconnect(server.name);
+    reconnecting.then((connected) => {
       server.connectionStatus = this.callbacks.getConnectionStatus(server.name);
       server.failureMessage = this.callbacks.getFailureMessage?.(server.name) ?? null;
       if (server.connectionStatus === "connected") {

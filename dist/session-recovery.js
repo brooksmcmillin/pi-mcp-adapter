@@ -61,6 +61,14 @@ function hasSessionId(connection) {
     const transport = connection.transport;
     return transport?.sessionId != null;
 }
+// A replacement reserves the old route for manual cutover, not automatic recovery.
+const suppressedRoutes = new WeakSet();
+export function suppressAutomaticRouteRecovery(connection) {
+    suppressedRoutes.add(connection);
+}
+export function isAutomaticRouteRecoverySuppressed(connection) {
+    return suppressedRoutes.has(connection);
+}
 export class SessionRecoveryAuthRequiredError extends Error {
     serverName;
     authMessage;
@@ -92,8 +100,8 @@ export async function withSessionRecovery(deps, serverName, fn) {
     }
     const hadSessionId = hasSessionId(connection);
     const definitionAtStart = deps.config.mcpServers[serverName];
-    const invoke = (conn) => deps.pendingCodingCall && deps.manager.runPendingCodingCall
-        ? deps.manager.runPendingCodingCall(serverName, conn, () => fn(conn), {
+    const invoke = (conn, call = fn) => deps.pendingCodingCall && deps.manager.runPendingCodingCall
+        ? deps.manager.runPendingCodingCall(serverName, conn, () => call(conn), {
             signal: deps.signal, notify: deps.onCodingWait,
             check: () => {
                 throwIfAborted(deps.signal);
@@ -101,11 +109,13 @@ export async function withSessionRecovery(deps, serverName, fn) {
                     throw new Error("Coding pending call cancelled by configuration change");
                 }
             },
-        }) : fn(conn);
+        }) : call(conn);
     try {
         return await invoke(connection);
     }
     catch (err) {
+        if (isAutomaticRouteRecoverySuppressed(connection))
+            throw err;
         const definition = deps.config.mcpServers[serverName];
         const unauthorized = err instanceof UnauthorizedError || (err instanceof SdkHttpError && err.status === 401);
         if (definition && supportsOAuth(definition) && unauthorized) {
@@ -136,9 +146,15 @@ export async function withSessionRecovery(deps, serverName, fn) {
             ? await deps.manager.reconnect(serverName, definition, connection, deps.signal)
             : await deps.manager.reconnect(serverName, definition, connection);
         throwIfAborted(deps.signal);
+        const requireRecoverableRoutes = () => {
+            if (isAutomaticRouteRecoverySuppressed(connection) || isAutomaticRouteRecoverySuppressed(freshConnection))
+                throw err;
+        };
+        requireRecoverableRoutes();
         if (freshConnection.status === "needs-auth") {
             freshConnection = await deps.onNeedsAuth?.(serverName) ?? freshConnection;
             throwIfAborted(deps.signal);
+            requireRecoverableRoutes();
         }
         if (freshConnection.status === "needs-auth") {
             throw new SessionRecoveryAuthRequiredError(serverName);
@@ -154,7 +170,11 @@ export async function withSessionRecovery(deps, serverName, fn) {
             logger.debug(`MCP metadata publication after reconnect failed for "${serverName}": ${message}`);
         }
         throwIfAborted(deps.signal);
-        return invoke(freshConnection);
+        return invoke(freshConnection, conn => {
+            requireRecoverableRoutes();
+            // Callers recheck after their own async preflight, just before dispatch.
+            return fn(conn, requireRecoverableRoutes);
+        });
     }
 }
 //# sourceMappingURL=session-recovery.js.map

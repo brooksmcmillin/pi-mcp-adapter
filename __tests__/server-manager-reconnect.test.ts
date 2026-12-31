@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { logger } from "../logger.ts";
 import { readFileSync } from "node:fs";
+import { SdkErrorCode, SdkHttpError } from "@modelcontextprotocol/client";
+import { suppressAutomaticRouteRecovery, withSessionRecovery } from "../session-recovery.ts";
 import { authenticate, createOAuthRuntime, shutdownOAuth } from "../mcp-auth-flow.ts";
 import * as callbacks from "../mcp-callback-server.ts";
 import * as auth from "../mcp-auth.ts";
-import { beginOAuthRevocation, getAuthStorageOptions, resetTestAuthSecretStore, saveAuthEntry } from "../mcp-auth.ts";
+import { beginOAuthRegistrationReplacement, beginOAuthRevocation, getAuthStorageOptions, resetTestAuthSecretStore, saveAuthEntry } from "../mcp-auth.ts";
 
 type OAuthProviderLike = {
   tokens?: () => Promise<unknown>;
@@ -285,7 +287,83 @@ describe("McpServerManager.reconnect", () => {
     expect(manager.getConnection("remote")).toBe(c1);
   });
 
-  it("does not publish a reconnect superseded by an incompatible OAuth attempt during task attachment", async () => {
+  it("rejects both callers when OAuth replacement supersedes a shared unpublished connect", async () => {
+    const { McpServerManager } = await import("../server-manager.ts");
+    const manager = new McpServerManager();
+    const oauthDef = { ...def, auth: "oauth" as const };
+    const attached = deferred();
+    const releaseAttachment = deferred();
+    mocks.taskAttachImplementations.push(async () => {
+      attached.resolve();
+      await releaseAttachment.promise;
+    });
+    const original = manager.connect("shared-attachment", oauthDef);
+    await attached.promise;
+    const joined = manager.connect("shared-attachment", oauthDef);
+    await Promise.resolve();
+    beginOAuthRegistrationReplacement("shared-attachment", {})();
+    releaseAttachment.resolve();
+    const results = await Promise.allSettled([original, joined]);
+    expect(results.map(result => result.status)).toEqual(["rejected", "rejected"]);
+    expect(manager.getConnection("shared-attachment")).toBeUndefined();
+    expect(mocks.clients).toHaveLength(1);
+    expect(mocks.clients[0].close).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["proxy", "lazy"] as const)("does not start backoff for a superseded handshake (%s)", async path => {
+    const { McpServerManager } = await import("../server-manager.ts");
+    const { executeCall } = await import("../proxy-modes.ts");
+    const { lazyConnect } = await import("../init.ts");
+    const manager = new McpServerManager();
+    const oauthDef = { ...def, auth: "oauth" as const };
+    const state = {
+      config: { settings: {}, mcpServers: { demo: oauthDef } },
+      manager,
+      toolMetadata: new Map([["demo", [{ name: "demo_search", originalName: "search" }]]]),
+      failureTracker: new Map(), completedUiSessions: [],
+      owner: { isActive: () => true },
+    } as any;
+    const attempt = () => path === "proxy" ? executeCall(state, "demo_search", {}, "demo") : lazyConnect(state, "demo");
+    const attached = deferred();
+    const finishAttachment = deferred();
+    mocks.taskAttachImplementations.push(async () => {
+      attached.resolve();
+      await finishAttachment.promise;
+    });
+    const first = attempt();
+    await attached.promise;
+    const release = beginOAuthRegistrationReplacement("demo", {});
+    try {
+      await expect(manager.connect("demo", oauthDef)).rejects.toThrow(/OAuth registration retry/);
+      expect(manager.getConnection("demo")).toBeUndefined();
+    } finally {
+      release();
+      finishAttachment.resolve();
+      await first;
+    }
+    expect(state.failureTracker.has("demo")).toBe(false);
+    expect(manager.getConnection("demo")).toBeUndefined();
+    expect(mocks.clients[0].close).toHaveBeenCalledTimes(1);
+
+    const callTool = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "ok" }] });
+    mocks.connectImplementations.push(async () => {
+      const client = mocks.clients.at(-1);
+      client.listTools.mockResolvedValue({ tools: [{ name: "search", inputSchema: { type: "object" } }] });
+      client.callTool = callTool;
+    });
+    try {
+      const result = await attempt();
+      if (path === "proxy") {
+        expect(result).toMatchObject({ content: [{ type: "text", text: "ok" }] });
+        expect(callTool).toHaveBeenCalledTimes(1);
+      } else expect(result).toBe(true);
+      expect(manager.getConnection("demo")?.status).toBe("connected");
+    } finally {
+      await manager.close("demo");
+    }
+  });
+
+  it.each(["logout", "registration replacement"])("does not publish a reconnect superseded by %s during task attachment", async (reason) => {
     const { McpServerManager } = await import("../server-manager.ts");
     const manager = new McpServerManager();
     const oauthDef = { ...def, auth: "oauth" as const };
@@ -300,8 +378,9 @@ describe("McpServerManager.reconnect", () => {
 
     const reconnecting = manager.reconnect("attachment-race", oauthDef, stale);
     await attachmentStarted.promise;
-    const releaseRevocation = beginOAuthRevocation("attachment-race");
-    releaseRevocation();
+    const release = reason === "logout" ? beginOAuthRevocation("attachment-race")
+      : beginOAuthRegistrationReplacement("attachment-race", {});
+    release();
     const replacement = await manager.reconnect("attachment-race", oauthDef, stale);
     const delayedCandidate = mocks.clients[1];
 
@@ -311,6 +390,77 @@ describe("McpServerManager.reconnect", () => {
     expect(manager.getConnection("attachment-race")).toBe(replacement);
     expect(replacement.client).not.toBe(delayedCandidate);
     expect(delayedCandidate.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not abort a pending successor when retiring a displaced OAuth route", async () => {
+    const { McpServerManager } = await import("../server-manager.ts");
+    const manager = new McpServerManager();
+    const oauthDef = { ...def, auth: "oauth" as const };
+    const name = "oauth-retirement-successor";
+    const stale = await manager.connect(name, oauthDef);
+    const attached = deferred();
+    const finishAttach = deferred();
+    mocks.taskAttachImplementations.push(async () => {
+      attached.resolve();
+      await finishAttach.promise;
+    });
+    const reconnecting = manager.reconnect(name, oauthDef, stale);
+    await attached.promise;
+    const retiring = manager.retireOAuthRoute(name, stale);
+    finishAttach.resolve();
+    const fresh = await reconnecting;
+    await retiring;
+    expect(manager.getConnection(name)).toBe(fresh);
+    expect(mocks.clients[0].close).toHaveBeenCalledTimes(1);
+    expect(mocks.clients[1].close).not.toHaveBeenCalled();
+  });
+
+  it("retires a canceled OAuth route without replaying a tool whose session failure arrives late", async () => {
+    const { McpServerManager } = await import("../server-manager.ts");
+    const manager = new McpServerManager();
+    const oauthDef = { ...def, auth: "oauth" as const };
+    const name = "rollback-attachment";
+    const route = await manager.connect(name, oauthDef);
+    Object.assign(route.transport, { sessionId: "old-session" });
+    const toolResponse = deferred<string>();
+    const tool = vi.fn().mockImplementationOnce(() => toolResponse.promise).mockResolvedValue("ok");
+    const deps = { manager, config: { mcpServers: { [name]: oauthDef } } };
+    const call = withSessionRecovery(deps, name, tool);
+    expect(tool).toHaveBeenCalledTimes(1);
+
+    const attached = deferred();
+    const finishAttach = deferred();
+    mocks.taskAttachImplementations.push(async () => {
+      attached.resolve();
+      await finishAttach.promise;
+    });
+    const pending = manager.reconnect(name, oauthDef, route);
+    const rejected = expect(pending).rejects.toThrow("OAuth registration retry superseded this sign-in");
+    await attached.promise;
+    beginOAuthRegistrationReplacement(name, {})();
+    suppressAutomaticRouteRecovery(route);
+    const retiring = manager.retireOAuthRoute(name, route);
+    expect(manager.getConnection(name)).toBe(route);
+
+    const expired = new SdkHttpError(SdkErrorCode.ClientHttpNotImplemented, "Session not found", { status: 404 });
+    toolResponse.reject(expired);
+    try {
+      await expect(call).rejects.toBe(expired);
+      expect(tool).toHaveBeenCalledTimes(1);
+      expect(mocks.clients).toHaveLength(2);
+      expect(mocks.clients[0].close).not.toHaveBeenCalled();
+    } finally {
+      finishAttach.resolve();
+      await rejected;
+      await retiring;
+    }
+    expect(mocks.clients[1].close).toHaveBeenCalledTimes(1);
+    expect(manager.getConnection(name)).toBeUndefined();
+    expect(mocks.clients).toHaveLength(2);
+    expect((await manager.connect(name, oauthDef)).status).toBe("connected");
+    await expect(withSessionRecovery(deps, name, tool)).resolves.toBe("ok");
+    expect(tool).toHaveBeenCalledTimes(2);
+    expect(mocks.clients).toHaveLength(3);
   });
 
   it.each([

@@ -9,6 +9,7 @@ export declare class McpLifecycleManager {
     private readonly manager;
     private readonly hasPendingAuthForServer;
     private keepAliveServers;
+    private oauthRecovery;
     private allServers;
     private serverSettings;
     private globalIdleTimeout;
@@ -34,6 +35,8 @@ export declare class McpLifecycleManager {
     registerServer(name: string, definition: ServerDefinition, settings?: {
         idleTimeout?: number;
     }): void;
+    deferKeepAliveUntilConnected(name: string): void;
+    acknowledgeConnection(name: string): void;
     unregisterServer(name: string): void;
     setGlobalIdleTimeout(minutes: number): void;
     setIdleShutdownCallback(callback: (serverName: string) => void): void;
@@ -49,6 +52,7 @@ export declare class McpLifecycleManager {
     private connectionFailureTarget;
     private reportConnectionFailure;
     private deferRefreshTimeout;
+    private isRecoveryDeferred;
     private recordRetry;
     private getIdleTimeout;
     gracefulShutdown(): Promise<void>;

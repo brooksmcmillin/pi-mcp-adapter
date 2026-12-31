@@ -298,10 +298,12 @@ async function invokeRequestHeadersCommand(
 export function createRequestHeadersCommandFetch(
   config: HttpRequestHeadersCommand,
   delegate: FetchLike = globalThis.fetch,
+  beforeDispatch?: (init?: RequestInit) => (() => void) | undefined,
 ) {
   // Validate static configuration before the first request.
   resolvedCommand(config);
   return async (input: URL | RequestInfo, init?: RequestInit): Promise<Response> => {
+    const checkDispatch = beforeDispatch?.(init);
     const request = new Request(input, init);
     const signal = init?.signal === null
       ? request.signal
@@ -315,6 +317,7 @@ export function createRequestHeadersCommandFetch(
     }, signal);
     const headers = new Headers(request.headers);
     derived.forEach((value, name) => headers.set(name, value));
+    checkDispatch?.();
     return delegate(new URL(request.url), {
       method: request.method,
       headers,

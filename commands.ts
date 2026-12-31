@@ -32,6 +32,7 @@ import { loadMetadataCache, reconstructPromptMetadata, withSessionMetadata } fro
 import { buildToolMetadata, cacheReader, executorAppToolsLine, executorAppToolsStatus, executorCatalogNotes, ownTools } from "./tool-metadata.ts";
 import { authenticate, removeAuth, type AuthenticateOptions, type McpOAuthRuntime } from "./mcp-auth-flow.ts";
 import { getAuthStorageOptions, inspectAuthForUrl, type AuthStorageOptions } from "./mcp-auth.ts";
+import { suppressAutomaticRouteRecovery } from "./session-recovery.ts";
 import { inspectBearerTokenForUrl, removeBearerToken } from "./mcp-bearer-store.ts";
 import { loadOnboardingState, markSetupCompleted as persistSetupCompleted, markSharedConfigHintShown } from "./onboarding-state.ts";
 import { findPiSignInImports, importPiSignIn } from "./pi-signin-import.ts";
@@ -338,6 +339,7 @@ export async function reconnectServer(
   state: McpExtensionState,
   ctx: ExtensionContext,
   name: string,
+  retry?: McpAuthResult["registrationRetry"],
 ): Promise<boolean> {
   const definition = state.config.mcpServers[name];
   const ui = ctx.hasUI ? ctx.ui : undefined;
@@ -356,7 +358,7 @@ export async function reconnectServer(
   try {
     state.owner?.throwIfInactive();
     const current = state.manager.getConnection(name);
-    const connection = current
+    const connection = current && (!retry || current === retry.route)
       ? await state.manager.reconnect(name, definition, current, signal)
       : await state.manager.connect(name, definition, signal);
     state.owner?.throwIfInactive();
@@ -402,12 +404,17 @@ export async function reconnectServer(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (isAbortError(error, signal)) throw error;
-    recordFailure(state, name, message);
+    recordFailure(state, name, error);
     if (ui) {
       ui.notify(`MCP: Failed to reconnect to ${name}: ${sanitizeTerminalText(message)}`, "error");
     }
     updateStatusBar(state);
     return false;
+  } finally {
+    if (retry?.route && state.manager.getConnection(name) === retry.route) {
+      await state.manager.retireOAuthRoute(name, retry.route).catch(() => {});
+      updateStatusBar(state);
+    }
   }
 }
 
@@ -439,8 +446,13 @@ export async function authenticateServer(
   signal?: AbortSignal,
   runtime?: McpOAuthRuntime,
   sharedAuthStorageOptions?: AuthStorageOptions,
-  enrollmentOptions: Pick<AuthenticateOptions, "firstBasicEnrollmentOnly"> = {},
+  options: Pick<AuthenticateOptions, "firstBasicEnrollmentOnly" | "allowRegistrationRetry"> & {
+    routes?: McpExtensionState;
+  } = {},
 ): Promise<McpAuthResult> {
+  const { routes, ...enrollmentOptions } = options;
+  let retry: McpAuthResult["registrationRetry"];
+  let handoff = false;
   const ui = ctx.hasUI ? ctx.ui : undefined;
   const cwd = ctx.cwd;
   signal ??= ctx.signal;
@@ -493,6 +505,12 @@ export async function authenticateServer(
       ...(Object.keys(authStorageOptions).length > 0 ? { authStorageOptions } : {}),
       onAuthorizationUrl: () => {},
       openAuthorizationUrl: openBrowser,
+      ...(routes ? { onRegistrationRetryStart: () => {
+        const route = routes.manager.getConnection(serverName);
+        if (route) suppressAutomaticRouteRecovery(route);
+        routes.lifecycle.deferKeepAliveUntilConnected(serverName);
+        retry = { route };
+      } } : {}),
       onDeviceAuthorization: ({ verificationUri, userCode }, pairingSignal, cancel) => {
         if (pairingSignal.aborted) return;
         const activationUrl = new URL(verificationUri);
@@ -505,12 +523,13 @@ export async function authenticateServer(
           { signal: pairingSignal },
         ).then(() => { if (!pairingSignal.aborted) cancel(); }, cancel);
       },
-      onAuthorizationInput: async (authorizationUrl, inputSignal) => {
+      onAuthorizationInput: async (authorizationUrl, inputSignal, canRetryRegistration) => {
         if (inputSignal.aborted) return undefined;
         return ui.input(
           `Complete ${serverName} OAuth\n\n` +
             `${terminalHyperlink("Open authorization page", authorizationUrl)}\n${terminalHyperlink(authorizationUrl, authorizationUrl)}\n\n` +
-            "Approve access, then paste the full callback URL from the browser address bar below.",
+            "Approve access, then paste the full callback URL from the browser address bar below." +
+            (canRetryRegistration ? '\nIf the browser says the client is unknown, type "retry" to register a new client.' : ""),
           undefined,
           { signal: inputSignal },
         );
@@ -523,7 +542,8 @@ export async function authenticateServer(
     if (status === "authenticated") {
       const message = `OAuth authentication successful for "${serverName}".`;
       ui.notify(message, "info");
-      return { ok: true, message };
+      handoff = true;
+      return { ok: true, message, ...(retry ? { registrationRetry: retry } : {}) };
     }
 
     const message = `OAuth authentication failed for "${serverName}".`;
@@ -536,6 +556,17 @@ export async function authenticateServer(
     return { ok: false, message };
   } finally {
     if (!signal?.aborted) ui.setStatus("mcp-auth", undefined);
+    if (!handoff && retry && routes) {
+      const current = routes.manager.getConnection(serverName);
+      const retire = current !== undefined && current === retry.route;
+      if (current !== retry.route && current?.status !== "connected") routes.lifecycle.deferKeepAliveUntilConnected(serverName);
+      if (retire) {
+        await routes.manager.retireOAuthRoute(serverName, current).catch(() => {
+          if (!signal?.aborted) ui.notify(`Could not cleanly close the old connection for "${serverName}".`, "warning");
+        });
+        updateStatusBar(routes);
+      }
+    }
   }
 }
 
@@ -791,7 +822,9 @@ function buildMcpPanelCallbacks(
   const authStatusFailures = new Map<string, string>();
 
   return {
-    reconnect: (serverName: string) => reconnectServer(state, ctx, serverName),
+    reconnect: (serverName: string, retry?: McpAuthResult["registrationRetry"]) => retry
+      ? reconnectServer(state, ctx, serverName, retry)
+      : reconnectServer(state, ctx, serverName),
     canAuthenticate: (serverName: string) => {
       const definition = config.mcpServers[serverName];
       return definition ? !isServerDisabled(definition) && supportsOAuth(definition) : false;
@@ -808,6 +841,7 @@ function buildMcpPanelCallbacks(
           state.owner?.signal,
           state.oauthRuntime,
           state.authStorageOptions,
+          { routes: state },
         );
       } finally {
         overlay?.setHidden(false);

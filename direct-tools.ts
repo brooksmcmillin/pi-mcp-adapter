@@ -277,8 +277,9 @@ export function createDirectToolExecutor(
             onNeedsAuth: recoverAuthConnection,
           },
           spec.serverName,
-          async (conn) => {
+          async (conn, beforeReplayDispatch) => {
             const refreshRead = await state.manager.prepareResourceUse?.(spec.serverName, spec.resourceUri!, conn);
+            beforeReplayDispatch?.();
             return conn.client.readResource(
               { uri: spec.resourceUri! },
               refreshRead ? { ...requestOptions, cacheMode: "refresh" } : requestOptions,
@@ -340,8 +341,9 @@ export function createDirectToolExecutor(
           onNeedsAuth: recoverAuthConnection,
         },
         spec.serverName,
-        async (conn) => {
+        async (conn, beforeReplayDispatch) => {
           await state.manager.ensureListen?.(spec.serverName, conn);
+          const call = callToolOn(conn, ownedSignal, backgroundTasks && !isExecutorConnection(conn) ? (task) => { startedTask = task; } : undefined);
           return callToolAnsweringExecutorPauses({
             conn,
             manager: state.manager,
@@ -350,7 +352,10 @@ export function createDirectToolExecutor(
             toolName: spec.originalName,
             requestOptions,
             signal: ownedSignal,
-            call: callToolOn(conn, ownedSignal, backgroundTasks && !isExecutorConnection(conn) ? (task) => { startedTask = task; } : undefined),
+            call: (params, options) => {
+              beforeReplayDispatch?.();
+              return call(params, options);
+            },
           });
         },
       );

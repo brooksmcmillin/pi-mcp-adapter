@@ -1,12 +1,12 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { McpServerManager } from "../server-manager.ts";
 import { completeAuth, createOAuthRuntime, shutdownOAuth, startAuth } from "../mcp-auth-flow.ts";
 import { waitForCallback } from "../mcp-callback-server.ts";
-import { getAuthForUrl, resetTestAuthSecretStore, updateTokens } from "../mcp-auth.ts";
+import { beginOAuthRegistrationReplacement, getAuthForUrl, resetTestAuthSecretStore, updateTokens } from "../mcp-auth.ts";
 
 const managers: McpServerManager[] = [];
 afterEach(async () => {
@@ -15,12 +15,15 @@ afterEach(async () => {
   resetTestAuthSecretStore();
 });
 
-it("requires both service authentication and OAuth for MCP, including refresh and reconnect", async () => {
+it.each(["route reservation", "new saved pair"])("fences held OAuth refresh and SDK resend (%s)", async change => {
   resetTestAuthSecretStore();
   const service = "synthetic-service-key";
   let origin = "";
   let tokenNumber = 0;
   let rejectExpiredAccess = false;
+  let rejectNextTool = false;
+  let toolRequests = 0;
+  let release401: (() => void) | undefined;
   const grants: string[] = [];
   const requests: { path: string; service?: string; authorization?: string }[] = [];
   const json = (response: ServerResponse, body: unknown, status = 200) => {
@@ -76,6 +79,18 @@ it("requires both service authentication and OAuth for MCP, including refresh an
     }
     if (request.method !== "POST") { response.writeHead(405).end(); return; }
     const message = JSON.parse(await readBody(request));
+    if (message.method === "tools/call") {
+      toolRequests++;
+      if (rejectNextTool) {
+        rejectNextTool = false;
+        response.writeHead(401, { "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` });
+        response.flushHeaders();
+        release401 = () => { response.end(); };
+        return;
+      }
+      json(response, { jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "ok" }] } });
+      return;
+    }
     const result = message.method === "initialize"
       ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "two-gate", version: "1.0.0" } }
       : message.method === "tools/list" ? { tools: [] } : undefined;
@@ -114,10 +129,70 @@ it("requires both service authentication and OAuth for MCP, including refresh an
     // Expiry exercises the real transport's SDK refresh path on reconnect.
     rejectExpiredAccess = true;
     updateTokens("two-gate", { ...getAuthForUrl("two-gate", url)!.tokens!, expiresAt: Date.now() / 1000 - 3600 }, url);
-    expect((await manager.connect("two-gate", definition)).status).toBe("connected");
+    const directory = mkdtempSync(join(tmpdir(), "mcp-held-signing-"));
+    const entered = join(directory, "entered");
+    const release = join(directory, "release");
+    const script = join(directory, "sign.cjs");
+    writeFileSync(script, `
+      const fs = require("node:fs");
+      let input = "";
+      process.stdin.on("data", chunk => input += chunk);
+      process.stdin.on("end", () => {
+        const { bodyBase64 } = JSON.parse(input);
+        const grant = new URLSearchParams(Buffer.from(bodyBase64, "base64").toString()).get("grant_type");
+        if (grant !== "refresh_token") return process.stdout.write("{}");
+        fs.writeFileSync(${JSON.stringify(entered)}, "");
+        const gate = setInterval(() => {
+          if (!fs.existsSync(${JSON.stringify(release)})) return;
+          clearInterval(gate);
+          process.stdout.write("{}");
+        }, 5);
+      });
+    `);
+    const pending = manager.connect("two-gate", {
+      ...definition, requestHeadersCommand: { command: process.execPath, args: [script], timeoutMs: 10000 },
+    }).then(connection => connection.status, () => "rejected");
+    let rollback: (() => void) | undefined;
+    try {
+      await expect.poll(() => existsSync(entered), { timeout: 8000 }).toBe(true);
+      if (change === "route reservation") rollback = beginOAuthRegistrationReplacement("two-gate", {});
+      else updateTokens("two-gate", { ...getAuthForUrl("two-gate", url)!.tokens!, refreshToken: "new-saved-refresh" }, url);
+      writeFileSync(release, "");
+      expect(await pending).not.toBe("connected");
+      expect(grants).toEqual(["authorization_code"]);
+      expect(getAuthForUrl("two-gate", url)?.tokens?.accessToken).toBe("oauth-1");
+    } finally {
+      writeFileSync(release, "");
+      await pending;
+      rollback?.();
+      rmSync(directory, { recursive: true, force: true });
+    }
+    // A fresh explicit connection can still refresh the preserved pair.
+    const connected = await manager.connect("two-gate", definition);
+    expect(connected.status).toBe("connected");
     expect(grants).toEqual(["authorization_code", "refresh_token"]);
     expect(getAuthForUrl("two-gate", url)?.tokens?.accessToken).toBe("oauth-2");
     expect(requests.some(request => request.path === "/mcp" && request.service === service && request.authorization === "Bearer oauth-2")).toBe(true);
+    rejectNextTool = true;
+    const tool = connected.client!.callTool({ name: "sample" }).then(() => "resolved", () => "rejected");
+    let finishReplacement: (() => void) | undefined;
+    try {
+      // The SDK has saved a successful refresh, but its original 401 body
+      // still holds the internal resend before the transport's JSON dispatch.
+      await expect.poll(() => getAuthForUrl("two-gate", url)?.tokens?.accessToken).toBe("oauth-3");
+      expect(release401).toBeDefined();
+      finishReplacement = beginOAuthRegistrationReplacement("two-gate", {});
+      release401?.();
+      expect(await tool).toBe("rejected");
+      expect(toolRequests).toBe(1);
+      await manager.retireOAuthRoute("two-gate", connected);
+    } finally {
+      release401?.();
+      finishReplacement?.();
+    }
+    const successor = await manager.connect("two-gate", definition);
+    expect(await successor.client!.callTool({ name: "sample" })).toMatchObject({ content: [{ text: "ok" }] });
+    expect(toolRequests).toBe(2);
     for (const request of requests.filter(request => request.path.startsWith("/.well-known/") || request.path === "/register" || request.path === "/token")) {
       expect(request.service).toBe(service);
     }
@@ -127,7 +202,7 @@ it("requires both service authentication and OAuth for MCP, including refresh an
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
-});
+}, 20000);
 
 it("signs connection-owned cross-origin token and MCP requests, but not provider metadata", async () => {
   const directory = mkdtempSync(join(tmpdir(), "mcp-oauth-signing-"));

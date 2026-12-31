@@ -90,13 +90,16 @@ describe("mcp-auth-flow explicit auth", () => {
     expect(mocks.stopCallbackServerIfIdle).toHaveBeenCalledOnce();
   });
 
-  it("releases the idle callback server when callback startup fails", async () => {
+  it("releases a failed callback reservation without clearing another flow's stored state", async () => {
     mocks.ensureCallbackServer.mockRejectedValueOnce(new Error("callback bind failed"));
     const { startAuth } = await import("../mcp-auth-flow.ts");
+    const { getOAuthState, updateOAuthState } = await import("../mcp-auth.ts");
+    updateOAuthState("bind-failure", "unrelated-state");
 
     await expect(startAuth("bind-failure", "https://api.example.com/mcp", { auth: "oauth" }))
       .rejects.toThrow("callback bind failed");
 
+    expect(getOAuthState("bind-failure")).toBe("unrelated-state");
     expect(mocks.releaseCallbackServer).toHaveBeenCalledOnce();
     expect(mocks.stopCallbackServerIfIdle).toHaveBeenCalledOnce();
     expect(mocks.sdkAuth).not.toHaveBeenCalled();

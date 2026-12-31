@@ -1,6 +1,8 @@
 import { type McpConfig } from "./types.ts";
 import type { McpServerManager, ServerConnection } from "./server-manager.ts";
 export declare function isTerminatedSession(err: unknown, hadSessionId: boolean): boolean;
+export declare function suppressAutomaticRouteRecovery(connection: ServerConnection): void;
+export declare function isAutomaticRouteRecoverySuppressed(connection: ServerConnection): boolean;
 export declare class SessionRecoveryAuthRequiredError extends Error {
     readonly serverName: string;
     readonly authMessage?: string | undefined;
@@ -25,4 +27,4 @@ export interface SessionRecoveryDeps {
  * server having been removed from config in the meantime — propagates
  * unchanged through the caller's existing error handling.
  */
-export declare function withSessionRecovery<T>(deps: SessionRecoveryDeps, serverName: string, fn: (conn: ServerConnection) => Promise<T>): Promise<T>;
+export declare function withSessionRecovery<T>(deps: SessionRecoveryDeps, serverName: string, fn: (conn: ServerConnection, beforeReplayDispatch?: () => void) => Promise<T>): Promise<T>;

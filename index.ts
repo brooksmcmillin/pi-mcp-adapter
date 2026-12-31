@@ -2377,10 +2377,12 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
         commandCtx.signal,
         state.oauthRuntime,
         state.authStorageOptions,
+        { routes: state },
       );
       if (result.ok) {
         commandOwner?.throwIfInactive();
-        await commands.reconnectServer(state, commandCtx, serverName);
+        if (result.registrationRetry) await commands.reconnectServer(state, commandCtx, serverName, result.registrationRetry);
+        else await commands.reconnectServer(state, commandCtx, serverName);
       }
     },
   });
@@ -2939,6 +2941,12 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
             return {
               content: [{ type: "text" as const, text: "auth-complete requires args with `redirectUrl`, `code`, or `input`." }],
               details: { mode: "auth-complete", error: "missing_input" },
+            };
+          }
+          if (parsedArgs?.redirectUrl != null && !URL.canParse(input.trim())) {
+            return {
+              content: [{ type: "text" as const, text: "Paste the full OAuth callback URL in `redirectUrl`." }],
+              details: { mode: "auth-complete", error: "invalid_redirect_url" },
             };
           }
           return signal

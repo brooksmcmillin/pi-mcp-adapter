@@ -123,6 +123,7 @@ export declare class McpServerManager {
     getRequestOptions(name: string, signal?: AbortSignal): RequestOptions | undefined;
     private getResolvedRequestTimeoutMs;
     private buildRequestOptions;
+    private captureConnectionOAuthAuthority;
     private arbitrateConnectionAttempt;
     connect(name: string, definition: ServerDefinition, signal?: AbortSignal): Promise<ServerConnection>;
     /**
@@ -154,6 +155,7 @@ export declare class McpServerManager {
     registerResourceUpdatedListener(token: string, serverName: string, uri: string, listener: ResourceUpdatedListener): void;
     removeResourceUpdatedListener(token: string): void;
     private doReconnect;
+    private disposeIfOAuthSuperseded;
     private createConnection;
     private enrichHttpConnectionError;
     private connectClientWithAbort;
@@ -177,6 +179,7 @@ export declare class McpServerManager {
     removeUiStreamListener(streamToken: string): void;
     getPrompt(name: string, promptName: string, args?: Record<string, string>, signal?: AbortSignal): Promise<GetPromptResult>;
     readResource(name: string, uri: string, signal?: AbortSignal): Promise<ReadResourceResult>;
+    retireOAuthRoute(name: string, expected: ServerConnection): Promise<void>;
     close(name: string): Promise<void>;
     private disposeConnection;
     closeAll(): Promise<void>;

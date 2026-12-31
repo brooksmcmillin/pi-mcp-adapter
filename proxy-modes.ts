@@ -1461,7 +1461,7 @@ export async function executeConnect(state: McpExtensionState, serverName: strin
     return executeList(state, serverName);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (!isAbortError(error, ownedSignal)) recordFailure(state, serverName, message);
+    if (!isAbortError(error, ownedSignal)) recordFailure(state, serverName, error);
     updateStatusBar(state);
     return {
       content: [{ type: "text" as const, text: `Failed to connect to "${serverName}": ${message}` }],
@@ -1884,7 +1884,7 @@ export async function executeCall(
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (!isAbortError(error, ownedSignal)) recordFailure(state, serverName, message);
+      if (!isAbortError(error, ownedSignal)) recordFailure(state, serverName, error);
       updateStatusBar(state);
       return {
         content: [{ type: "text" as const, text: `Failed to connect to "${serverName}": ${message}` }],
@@ -1997,8 +1997,9 @@ export async function executeCall(
           onNeedsAuth: recoverAuthConnection,
         },
         serverName,
-        async (conn) => {
+        async (conn, beforeReplayDispatch) => {
           const refreshRead = await state.manager.prepareResourceUse?.(serverName, toolMeta.resourceUri!, conn);
+          beforeReplayDispatch?.();
           return conn.client.readResource(
             { uri: toolMeta.resourceUri! },
             refreshRead ? { ...requestOptions, cacheMode: "refresh" } : requestOptions,
@@ -2074,8 +2075,9 @@ export async function executeCall(
         onNeedsAuth: recoverAuthConnection,
       },
       serverName,
-      async (conn) => {
+      async (conn, beforeReplayDispatch) => {
         await state.manager.ensureListen?.(serverName, conn);
+        const call = callToolOn(conn, ownedSignal, backgroundTasks && !isExecutorConnection(conn) ? (task) => { startedTask = task; } : undefined);
         return callToolAnsweringExecutorPauses({
           conn,
           manager: state.manager,
@@ -2084,7 +2086,10 @@ export async function executeCall(
           toolName: toolMeta.originalName,
           requestOptions,
           signal: ownedSignal,
-          call: callToolOn(conn, ownedSignal, backgroundTasks && !isExecutorConnection(conn) ? (task) => { startedTask = task; } : undefined),
+          call: (params, options) => {
+            beforeReplayDispatch?.();
+            return call(params, options);
+          },
         });
       },
     );

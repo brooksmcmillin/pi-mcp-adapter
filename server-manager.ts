@@ -57,6 +57,7 @@ import { CodingAuthorizationPaused, CodingCredentialPaused, type CodingRenewalPr
 import { explainRegistrationRejection, extractOAuthConfig, type McpOAuthRuntime } from "./mcp-auth-flow.ts";
 import {
   captureOAuthAuthority,
+  captureOrdinaryOAuthWriteAuthority,
   inspectAuthForUrl,
   invalidateAuthEntryCache,
   type AuthStorageOptions,
@@ -599,6 +600,12 @@ export class McpServerManager {
     };
   }
 
+  private captureConnectionOAuthAuthority(name: string): OAuthAuthority {
+    const checkLifecycle = captureOAuthAuthority(name, false, this.authStorageOptions);
+    const checkRegistration = captureOrdinaryOAuthWriteAuthority(name, this.authStorageOptions ?? {});
+    return () => { checkLifecycle(); checkRegistration(); };
+  }
+
   private arbitrateConnectionAttempt(
     name: string,
     oauthAuthority: OAuthAuthority | undefined,
@@ -613,18 +620,19 @@ export class McpServerManager {
     // close() aborts an attempt before its promise settles; a caller that joined it would get "was closed".
     const aborted = attempts.get(name)?.signal.aborted === true;
     let reusable = !aborted && oauthAuthority === undefined && existingAuthority === undefined;
+    let replacementCause: unknown;
     if (!aborted && oauthAuthority && existingAuthority) {
       try {
         existingAuthority();
         reusable = true;
-      } catch {
-        reusable = false;
+      } catch (cause) {
+        replacementCause = cause;
       }
     }
     if (reusable) return existingPromise;
 
     const replacedAttempt = attempts.get(name);
-    replacedAttempt?.abort(new Error(`MCP connection ${name} was replaced`));
+    replacedAttempt?.abort(new Error(`MCP connection ${name} was replaced`, { cause: replacementCause }));
     if (attempts.get(name) === replacedAttempt) attempts.delete(name);
     if (promises.get(name) === existingPromise) promises.delete(name);
     if (authorities.get(name) === existingAuthority) authorities.delete(name);
@@ -639,7 +647,7 @@ export class McpServerManager {
     const ownedSignal = combineAbortSignals(this.runtimeSignal, signal);
     throwIfAborted(ownedSignal);
     const oauthAuthority = definition.url && supportsOAuth(definition)
-      ? captureOAuthAuthority(name, false, this.authStorageOptions)
+      ? this.captureConnectionOAuthAuthority(name)
       : undefined;
     const closing = this.closePromises.get(name);
     if (closing) await abortable(closing, ownedSignal);
@@ -686,24 +694,26 @@ export class McpServerManager {
       credentialsInvalidated,
       oauthAuthority,
       attemptController,
-    );
-    this.connectPromises.set(name, promise);
-    if (oauthAuthority) this.connectOAuthAuthorities.set(name, oauthAuthority);
-    this.connectAttempts.set(name, attemptController);
-
-    try {
-      const connection = await promise;
+    ).then(async connection => {
       if (attemptController.signal.aborted || (this.closeGenerations.get(name) ?? 0) !== generation) {
         await this.disposeConnection(connection);
         throwIfAborted(attemptSignal);
         throw new Error(`MCP connection for ${name} was closed while connecting`);
       }
+      const refused = this.disposeIfOAuthSuperseded(connection, oauthAuthority);
+      if (refused) await refused;
       this.connections.set(name, connection);
       this.watchListenSubscription(name, connection, connection.listenSubscription);
       if ([...this.resourceUpdatedListeners.values()].some(registration => registration.serverName === name)) {
         void this.ensureListen(name, connection);
       }
       return connection;
+    });
+    this.connectPromises.set(name, promise);
+    if (oauthAuthority) this.connectOAuthAuthorities.set(name, oauthAuthority);
+    this.connectAttempts.set(name, attemptController);
+    try {
+      return await promise;
     } finally {
       if (this.connectPromises.get(name) === promise) this.connectPromises.delete(name);
       if (this.connectOAuthAuthorities.get(name) === oauthAuthority) {
@@ -735,7 +745,7 @@ export class McpServerManager {
     const ownedSignal = combineAbortSignals(this.runtimeSignal, signal);
     throwIfAborted(ownedSignal);
     const oauthAuthority = definition.url && supportsOAuth(definition)
-      ? captureOAuthAuthority(name, false, this.authStorageOptions)
+      ? this.captureConnectionOAuthAuthority(name)
       : undefined;
     // connect() and reconnect() are interchangeable retry entry points for a
     // published needs-auth route. They must not create competing OAuth owners.
@@ -1239,6 +1249,8 @@ export class McpServerManager {
       return routeAtPublish ?? this.connect(name, definition, signal);
     }
 
+    const refused = this.disposeIfOAuthSuperseded(fresh, oauthAuthority);
+    if (refused) await refused;
     fresh.inFlight = Math.max(fresh.inFlight, staleConnection.inFlight);
     this.connections.set(name, fresh);
     this.watchListenSubscription(name, fresh, fresh.listenSubscription);
@@ -1272,6 +1284,15 @@ export class McpServerManager {
       throw new Error(`MCP connection for ${name} was closed while reconnecting`);
     }
     return fresh;
+  }
+
+  private disposeIfOAuthSuperseded(connection: ServerConnection, authority?: OAuthAuthority): Promise<never> | undefined {
+    try {
+      authority?.();
+      return undefined;
+    } catch (error) {
+      return this.disposeConnection(connection).then(() => { throw error; });
+    }
   }
 
   private async createConnection(
@@ -1906,6 +1927,7 @@ export class McpServerManager {
         throw new Error(`MCP connection for ${serverName} was replaced while connecting`);
       }
       if (!oauthAuthority) throw new Error(`Missing OAuth authority for ${serverName}`);
+      oauthAuthority();
       const provider = new McpOAuthProvider(
         serverName,
         serverUrl,
@@ -1914,7 +1936,7 @@ export class McpServerManager {
         this.authStorageOptions,
         combineAbortSignals(this.oauthRuntime?.signal, signal),
         undefined,
-        oauthAuthority,
+        captureOAuthAuthority(serverName, true, this.authStorageOptions),
       );
       provider.setAuthFetch(createOAuthFetch(serverUrl, () => serviceHeaders,
         combineAbortSignals(this.oauthRuntime?.signal, signal), caFetch ? { delegate: caFetch.fetch } : {}));
@@ -1944,8 +1966,17 @@ export class McpServerManager {
         : { status: "explicit", provider: createAuthProvider() }
       : { status: "disabled" };
 
+    const assertDispatch = (authProvider: McpOAuthProvider, init?: RequestInit) => {
+      // The SDK can resend JSON-RPC itself after authorizing a 401, without
+      // passing through the adapter's session-recovery dispatch check.
+      if (init?.method === "POST" && typeof init.body === "string") oauthAuthority?.();
+      authProvider.assertGrantDispatch(init);
+    };
     const commandFetch = definition.requestHeadersCommand
-      ? createRequestHeadersCommandFetch(definition.requestHeadersCommand, caFetch?.fetch)
+      ? createRequestHeadersCommandFetch(definition.requestHeadersCommand, caFetch?.fetch, init => {
+        const authProvider = "provider" in authState ? authState.provider : undefined;
+        return authProvider && (() => assertDispatch(authProvider, init));
+      })
       : caFetch?.fetch;
     // requestHeadersCommand stays last in the header chain.
     const bearerFetch = bearerCommandResolver
@@ -1975,7 +2006,11 @@ export class McpServerManager {
             timeout: false, ...(requestFetch ? { delegate: requestFetch } : {}),
           }));
       }
-      const activeFetch = enrollment && authProvider ? authProvider.getAuthFetch() : requestFetch;
+      const delegate = enrollment && authProvider ? authProvider.getAuthFetch() : requestFetch;
+      const activeFetch: FetchLike | undefined = authProvider ? async (input, init) => {
+        assertDispatch(authProvider, init);
+        return (delegate ?? globalThis.fetch)(input, init);
+      } : delegate;
       let sseFetchFailure: unknown;
       const sseFailureCodes = kind !== "sse" ? []
         : isLoopbackUrl(serverUrl) ? ["ECONNREFUSED"]
@@ -2268,6 +2303,15 @@ export class McpServerManager {
     } finally {
       this.decrementInFlight(name);
       this.touch(name);
+    }
+  }
+
+  async retireOAuthRoute(name: string, expected: ServerConnection): Promise<void> {
+    while (this.connections.get(name) === expected) {
+      const successor = this.reconnectPromises.get(name) ?? this.connectPromises.get(name);
+      if (!successor) return this.close(name);
+      // Let an independently owned handshake publish and hand work over first.
+      await successor.catch(() => {});
     }
   }
 

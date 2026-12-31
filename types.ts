@@ -852,6 +852,7 @@ export function describeIgnoredSettings(provenance: ServerProvenance | undefined
 export interface McpAuthResult {
   ok: boolean;
   message?: string;
+  registrationRetry?: { route: import("./server-manager.ts").ServerConnection | undefined };
 }
 
 export interface CachedTool {
@@ -938,7 +939,7 @@ export interface MetadataCache {
 }
 
 export interface McpPanelCallbacks {
-  reconnect: (serverName: string) => Promise<boolean>;
+  reconnect: (serverName: string, retry?: McpAuthResult["registrationRetry"]) => Promise<boolean>;
   canAuthenticate: (serverName: string) => boolean;
   authenticate: (serverName: string) => Promise<McpAuthResult>;
   getConnectionStatus: (serverName: string) => "connected" | "idle" | "failed" | "needs-auth" | "blocked" | "disabled";

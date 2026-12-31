@@ -10,8 +10,13 @@
  * $MCP_OAUTH_DIR or <Pi agent dir>/mcp-oauth.
  */
 export type OAuthAuthority = () => void;
+export declare function isOAuthRegistrationRetryError(error: unknown): boolean;
 /** Capture immutable process-local authority for one server's OAuth lifecycle. */
 export declare function captureOAuthAuthority(serverName: string, assertNow?: boolean, options?: AuthStorageOptions): OAuthAuthority;
+/** Fence delayed registration writes across runtimes that share the same credential slot. */
+export declare function captureRegistrationAuthority(serverName: string, options: AuthStorageOptions): OAuthAuthority;
+export declare function beginOAuthRegistrationReplacement(serverName: string, options: AuthStorageOptions): () => void;
+export declare function captureOrdinaryOAuthWriteAuthority(serverName: string, options: AuthStorageOptions): OAuthAuthority;
 /** Basic consent and proof exchanges must not install after an SDK credential clear. */
 export declare function captureBasicEnrollmentAuthority(serverName: string, options: AuthStorageOptions, consentKey?: string): OAuthAuthority;
 /** Begin an overlap-safe process-local logout interval. */

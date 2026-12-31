@@ -278,7 +278,7 @@ describe("session recovery — Streamable HTTP wire path", () => {
 });
 
 describe("session recovery — proxy path (proxy-modes.ts executeCall)", () => {
-  it("recovers a terminated Streamable HTTP session transparently mid tool-call", async () => {
+  it.each([false, true])("recovers an expired session unless OAuth reserves the new route (reserved: %s)", async reserved => {
     const { executeCall } = await import("../proxy-modes.ts");
 
 
@@ -316,13 +316,25 @@ describe("session recovery — proxy path (proxy-modes.ts executeCall)", () => {
       completedUiSessions: [],
     } as any;
 
-    const result = await executeCall(state, "demo_search", { q: "hello" }, "demo");
+    const { suppressAutomaticRouteRecovery } = await import("../session-recovery.ts");
+    const listening = Promise.withResolvers<void>();
+    const releaseListen = Promise.withResolvers<void>();
+    state.manager.ensureListen = async (_name: string, conn: unknown) => {
+      if (conn !== fresh) return;
+      listening.resolve();
+      await releaseListen.promise;
+    };
+    const pending = executeCall(state, "demo_search", { q: "hello" }, "demo");
+    await Promise.race([listening.promise, pending.then(() => { throw new Error("Replay did not reach preflight"); })]);
+    if (reserved) suppressAutomaticRouteRecovery(fresh as never);
+    releaseListen.resolve();
+    const result = await pending;
 
     expect(stale.client.callTool).toHaveBeenCalledTimes(1);
-    expect(fresh.client.callTool).toHaveBeenCalledTimes(1);
-    expect(manager.reconnect).toHaveBeenCalledWith("demo", state.config.mcpServers.demo, stale);
-    expect(manager.reconnect).toHaveBeenCalledTimes(1);
-    expect(result.content[0].text).toContain("ok");
+    expect(fresh.client.callTool).toHaveBeenCalledTimes(reserved ? 0 : 1);
+    expect(manager.reconnect).toHaveBeenCalledExactlyOnceWith("demo", state.config.mcpServers.demo, stale);
+    if (reserved) expect(result.details).toMatchObject({ error: "call_failed" });
+    else expect(result.content[0].text).toContain("ok");
   });
 
   it("recovers a server-not-initialized MCP error transparently mid tool-call", async () => {
