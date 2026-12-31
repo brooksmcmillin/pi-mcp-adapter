@@ -131,6 +131,7 @@ export declare class McpOAuthProvider implements OAuthClientProvider {
      * Returns undefined if no tokens exist or if the server URL has changed.
      */
     tokens(ctx?: OAuthClientInformationContext): Promise<OAuthTokens | undefined>;
+    private assertTokenRequestClient;
     /**
      * Save OAuth tokens.
      */

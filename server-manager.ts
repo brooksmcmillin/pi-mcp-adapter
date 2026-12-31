@@ -1966,10 +1966,16 @@ export class McpServerManager {
         : { status: "explicit", provider: createAuthProvider() }
       : { status: "disabled" };
 
+    const assertDispatch = (authProvider: McpOAuthProvider, init?: RequestInit) => {
+      // The SDK can resend JSON-RPC itself after authorizing a 401, without
+      // passing through the adapter's session-recovery dispatch check.
+      if (init?.method === "POST" && typeof init.body === "string") oauthAuthority?.();
+      authProvider.assertGrantDispatch(init);
+    };
     const commandFetch = definition.requestHeadersCommand
       ? createRequestHeadersCommandFetch(definition.requestHeadersCommand, caFetch?.fetch, init => {
-        const provider = "provider" in authState ? authState.provider : undefined;
-        return provider && (() => provider.assertGrantDispatch(init));
+        const authProvider = "provider" in authState ? authState.provider : undefined;
+        return authProvider && (() => assertDispatch(authProvider, init));
       })
       : caFetch?.fetch;
     // requestHeadersCommand stays last in the header chain.
@@ -2000,11 +2006,11 @@ export class McpServerManager {
             timeout: false, ...(requestFetch ? { delegate: requestFetch } : {}),
           }));
       }
-      const activeFetch: FetchLike | undefined = enrollment && authProvider ? authProvider.getAuthFetch()
-        : authProvider ? async (input, init) => {
-          authProvider.assertGrantDispatch(init);
-          return (requestFetch ?? globalThis.fetch)(input, init);
-        } : requestFetch;
+      const delegate = enrollment && authProvider ? authProvider.getAuthFetch() : requestFetch;
+      const activeFetch: FetchLike | undefined = authProvider ? async (input, init) => {
+        assertDispatch(authProvider, init);
+        return (delegate ?? globalThis.fetch)(input, init);
+      } : delegate;
       let sseFetchFailure: unknown;
       const sseFailureCodes = kind !== "sse" ? []
         : isLoopbackUrl(serverUrl) ? ["ECONNREFUSED"]

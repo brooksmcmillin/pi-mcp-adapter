@@ -412,10 +412,13 @@ export class McpOAuthProvider implements OAuthClientProvider {
     // The SDK sends grants as URLSearchParams; MCP requests use JSON.
     if (init?.body instanceof URLSearchParams) {
       const grant = init.body.get("grant_type")
-      if (grant === "refresh_token" || grant === "authorization_code") {
+      if (grant === "refresh_token" || grant === "authorization_code" || grant === "client_credentials") {
         this.throwIfInactive()
         if (this.registrationRetry) this.assertReplacementPair(this.registrationRetry)
-        else this.assertOrdinaryWrite()
+        else {
+          this.assertOrdinaryWrite()
+          if (this.tokenRequestClient?.dynamicRevision) this.assertTokenRequestClient()
+        }
       }
     }
   }
@@ -820,6 +823,17 @@ export class McpOAuthProvider implements OAuthClientProvider {
     return toOAuthTokens(entry.tokens)
   }
 
+  private assertTokenRequestClient(): void {
+    if (!this.tokenRequestClient) return
+    invalidateAuthEntryCache(this.serverName, this.storageOptions)
+    const entry = getAuthForUrl(this.serverName, this.serverUrl, this.storageOptions)
+    const { id, dynamicRevision } = this.tokenRequestClient
+    if (entry?.clientInfo?.clientId !== id || (dynamicRevision &&
+      (!isDeepStrictEqual(entry.clientInfo, dynamicRevision.clientInfo) || !isDeepStrictEqual(entry.tokens, dynamicRevision.tokens)))) {
+      throw new Error("OAuth client changed during token exchange")
+    }
+  }
+
   /**
    * Save OAuth tokens.
    */
@@ -878,15 +892,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
       saveAuthEntry(this.serverName, { ...entry, clientInfo: this.flowClientInfo, tokens: storedTokens }, this.serverUrl, this.storageOptions)
     } else {
       this.assertOrdinaryWrite()
-      if (this.tokenRequestClient) {
-        invalidateAuthEntryCache(this.serverName, this.storageOptions)
-        const entry = getAuthForUrl(this.serverName, this.serverUrl, this.storageOptions)
-        const revision = this.tokenRequestClient.dynamicRevision
-        if (entry?.clientInfo?.clientId !== this.tokenRequestClient.id || (revision &&
-          (!isDeepStrictEqual(entry.clientInfo, revision.clientInfo) || !isDeepStrictEqual(entry.tokens, revision.tokens)))) {
-          throw new Error("OAuth client changed during token exchange")
-        }
-      }
+      this.assertTokenRequestClient()
       updateTokens(this.serverName, storedTokens, this.serverUrl, this.storageOptions)
     }
     this.tokenRequestClient = undefined

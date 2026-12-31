@@ -15,12 +15,15 @@ afterEach(async () => {
   resetTestAuthSecretStore();
 });
 
-it("requires both service authentication and OAuth for MCP, including refresh and reconnect", async () => {
+it.each(["route reservation", "new saved pair"])("fences held OAuth refresh and SDK resend (%s)", async change => {
   resetTestAuthSecretStore();
   const service = "synthetic-service-key";
   let origin = "";
   let tokenNumber = 0;
   let rejectExpiredAccess = false;
+  let rejectNextTool = false;
+  let toolRequests = 0;
+  let release401: (() => void) | undefined;
   const grants: string[] = [];
   const requests: { path: string; service?: string; authorization?: string }[] = [];
   const json = (response: ServerResponse, body: unknown, status = 200) => {
@@ -76,6 +79,18 @@ it("requires both service authentication and OAuth for MCP, including refresh an
     }
     if (request.method !== "POST") { response.writeHead(405).end(); return; }
     const message = JSON.parse(await readBody(request));
+    if (message.method === "tools/call") {
+      toolRequests++;
+      if (rejectNextTool) {
+        rejectNextTool = false;
+        response.writeHead(401, { "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` });
+        response.flushHeaders();
+        release401 = () => { response.end(); };
+        return;
+      }
+      json(response, { jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "ok" }] } });
+      return;
+    }
     const result = message.method === "initialize"
       ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "two-gate", version: "1.0.0" } }
       : message.method === "tools/list" ? { tools: [] } : undefined;
@@ -140,7 +155,8 @@ it("requires both service authentication and OAuth for MCP, including refresh an
     let rollback: (() => void) | undefined;
     try {
       await expect.poll(() => existsSync(entered), { timeout: 8000 }).toBe(true);
-      rollback = beginOAuthRegistrationReplacement("two-gate", {});
+      if (change === "route reservation") rollback = beginOAuthRegistrationReplacement("two-gate", {});
+      else updateTokens("two-gate", { ...getAuthForUrl("two-gate", url)!.tokens!, refreshToken: "new-saved-refresh" }, url);
       writeFileSync(release, "");
       expect(await pending).not.toBe("connected");
       expect(grants).toEqual(["authorization_code"]);
@@ -152,10 +168,31 @@ it("requires both service authentication and OAuth for MCP, including refresh an
       rmSync(directory, { recursive: true, force: true });
     }
     // A fresh explicit connection can still refresh the preserved pair.
-    expect((await manager.connect("two-gate", definition)).status).toBe("connected");
+    const connected = await manager.connect("two-gate", definition);
+    expect(connected.status).toBe("connected");
     expect(grants).toEqual(["authorization_code", "refresh_token"]);
     expect(getAuthForUrl("two-gate", url)?.tokens?.accessToken).toBe("oauth-2");
     expect(requests.some(request => request.path === "/mcp" && request.service === service && request.authorization === "Bearer oauth-2")).toBe(true);
+    rejectNextTool = true;
+    const tool = connected.client!.callTool({ name: "sample" }).then(() => "resolved", () => "rejected");
+    let finishReplacement: (() => void) | undefined;
+    try {
+      // The SDK has saved a successful refresh, but its original 401 body
+      // still holds the internal resend before the transport's JSON dispatch.
+      await expect.poll(() => getAuthForUrl("two-gate", url)?.tokens?.accessToken).toBe("oauth-3");
+      expect(release401).toBeDefined();
+      finishReplacement = beginOAuthRegistrationReplacement("two-gate", {});
+      release401?.();
+      expect(await tool).toBe("rejected");
+      expect(toolRequests).toBe(1);
+      await manager.retireOAuthRoute("two-gate", connected);
+    } finally {
+      release401?.();
+      finishReplacement?.();
+    }
+    const successor = await manager.connect("two-gate", definition);
+    expect(await successor.client!.callTool({ name: "sample" })).toMatchObject({ content: [{ text: "ok" }] });
+    expect(toolRequests).toBe(2);
     for (const request of requests.filter(request => request.path.startsWith("/.well-known/") || request.path === "/register" || request.path === "/token")) {
       expect(request.service).toBe(service);
     }
