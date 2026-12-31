@@ -2377,10 +2377,12 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
         commandCtx.signal,
         state.oauthRuntime,
         state.authStorageOptions,
+        { routes: state },
       );
       if (result.ok) {
         commandOwner?.throwIfInactive();
-        await commands.reconnectServer(state, commandCtx, serverName);
+        if (result.registrationRetry) await commands.reconnectServer(state, commandCtx, serverName, result.registrationRetry);
+        else await commands.reconnectServer(state, commandCtx, serverName);
       }
     },
   });

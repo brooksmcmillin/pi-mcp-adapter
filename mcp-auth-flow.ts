@@ -4,6 +4,7 @@
  * High-level OAuth flow management using the MCP SDK's built-in auth functions.
  */
 
+import { isDeepStrictEqual } from "node:util"
 import {
   auth as runSdkAuth,
   extractWWWAuthenticateParams,
@@ -29,6 +30,7 @@ import {
 } from "./mcp-callback-server.ts"
 import {
   getAuthForUrl,
+  invalidateAuthEntryCache,
   getAuthEntry,
   clearAllCredentials,
   clearClientInfo,
@@ -66,10 +68,13 @@ export interface McpOAuthRuntime {
 
 export interface AuthenticateOptions {
   firstBasicEnrollmentOnly?: boolean
+  allowRegistrationRetry?: boolean
   onDeviceAuthorization?: DeviceAuthOptions["onDeviceAuthorization"]
   onAuthorizationUrl?: (authorizationUrl: string) => void | Promise<void>
   /** Opens the authorization URL in a browser; without it the URL is only surfaced. */
   openAuthorizationUrl?: (authorizationUrl: string) => void | Promise<void>
+  /** Invoked only after an interactive retry acquires the registration slot. */
+  onRegistrationRetryStart?: () => void
   onAuthorizationInput?: (
     authorizationUrl: string,
     signal: AbortSignal,
@@ -708,8 +713,9 @@ export async function startAuth(
     }
     const normalizedAuth = getAuthForUrl(serverName, serverUrl, authStorageOptions)
     const savedClient = normalizedAuth?.clientInfo
-    const reusedDynamicClient = !registrationRetry && !config.clientId && !config.clientMetadataUrl
-      && !config.basicEnrollment && !config.codingEnrollment && savedClient && !savedClient.configPreRegistered
+    const reusedDynamicClient = !registrationRetry && !authProvider.didRegisterDynamicClient && !config.clientId
+      && !authProvider.basicEnrollmentEnabled && !authProvider.codingEnrollmentEnabled && savedClient
+      && savedClient.clientId !== authProvider.clientMetadataUrl && !savedClient.configPreRegistered
       && savedClient.clientId === storedAuth?.clientInfo?.clientId && Array.isArray(savedClient.redirectUris)
       && savedClient.clientId === capturedUrl.searchParams.get("client_id")
       && (await authProvider.discoveryState())?.authorizationServerMetadata?.registration_endpoint
@@ -1259,7 +1265,7 @@ export async function authenticate(
         oauthState,
         options.onAuthorizationInput,
         waitSignal,
-        !registrationRetry && pendingAuth.registrationRetry ? true : undefined,
+        options.allowRegistrationRetry !== false && !registrationRetry && pendingAuth.registrationRetry ? true : undefined,
       ).finally(() => { delete pendingAuthentication.backgroundWait })
       if (authorizationResponse.source === "retry-registration") {
         if (registrationRetry || !pendingAuth.registrationRetry) throw new Error("OAuth registration retry is not available")
@@ -1268,8 +1274,15 @@ export async function authenticate(
         }
         pendingAuth.authority()
         throwIfAborted(signal)
+        invalidateAuthEntryCache(serverName, authStorageOptions)
+        const current = getAuthForUrl(serverName, serverUrl, authStorageOptions)
+        if (!isDeepStrictEqual(current?.clientInfo, pendingAuth.registrationRetry.clientInfo)
+          || !isDeepStrictEqual(current?.tokens, pendingAuth.registrationRetry.tokens)) {
+          throw new Error("Saved OAuth credentials changed; start a new sign-in")
+        }
         pendingAuthentication.replacingRegistration = true
         finishReplacement = beginOAuthRegistrationReplacement(serverName, authStorageOptions)
+        options.onRegistrationRetryStart?.()
         await clearPendingAuthAndReleaseIfIdle(runtime, serverName, oauthState, authStorageOptions)
         authority()
         throwIfAborted(signal)

@@ -416,19 +416,20 @@ export class McpServerManager {
         // close() aborts an attempt before its promise settles; a caller that joined it would get "was closed".
         const aborted = attempts.get(name)?.signal.aborted === true;
         let reusable = !aborted && oauthAuthority === undefined && existingAuthority === undefined;
+        let replacementCause;
         if (!aborted && oauthAuthority && existingAuthority) {
             try {
                 existingAuthority();
                 reusable = true;
             }
-            catch {
-                reusable = false;
+            catch (cause) {
+                replacementCause = cause;
             }
         }
         if (reusable)
             return existingPromise;
         const replacedAttempt = attempts.get(name);
-        replacedAttempt?.abort(new Error(`MCP connection ${name} was replaced`));
+        replacedAttempt?.abort(new Error(`MCP connection ${name} was replaced`, { cause: replacementCause }));
         if (attempts.get(name) === replacedAttempt)
             attempts.delete(name);
         if (promises.get(name) === existingPromise)
@@ -1608,7 +1609,10 @@ export class McpServerManager {
                     : { status: "explicit", provider: createAuthProvider() }
                 : { status: "disabled" };
             const commandFetch = definition.requestHeadersCommand
-                ? createRequestHeadersCommandFetch(definition.requestHeadersCommand, caFetch?.fetch)
+                ? createRequestHeadersCommandFetch(definition.requestHeadersCommand, caFetch?.fetch, init => {
+                    const provider = "provider" in authState ? authState.provider : undefined;
+                    return provider && (() => provider.assertGrantDispatch(init));
+                })
                 : caFetch?.fetch;
             // requestHeadersCommand stays last in the header chain.
             const bearerFetch = bearerCommandResolver
@@ -1918,6 +1922,15 @@ export class McpServerManager {
         finally {
             this.decrementInFlight(name);
             this.touch(name);
+        }
+    }
+    async retireOAuthRoute(name, expected) {
+        while (this.connections.get(name) === expected) {
+            const successor = this.reconnectPromises.get(name) ?? this.connectPromises.get(name);
+            if (!successor)
+                return this.close(name);
+            // Let an independently owned handshake publish and hand work over first.
+            await successor.catch(() => { });
         }
     }
     async close(name) {

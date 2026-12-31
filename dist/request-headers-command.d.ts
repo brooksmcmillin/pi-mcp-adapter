@@ -7,4 +7,4 @@ export interface HttpRequestCommandEnvelope {
     bodyBase64: string;
 }
 /** Wrap fetch so a trusted command can derive headers from the exact request. */
-export declare function createRequestHeadersCommandFetch(config: HttpRequestHeadersCommand, delegate?: FetchLike): (input: URL | RequestInfo, init?: RequestInit) => Promise<Response>;
+export declare function createRequestHeadersCommandFetch(config: HttpRequestHeadersCommand, delegate?: FetchLike, beforeDispatch?: (init?: RequestInit) => (() => void) | undefined): (input: URL | RequestInfo, init?: RequestInit) => Promise<Response>;

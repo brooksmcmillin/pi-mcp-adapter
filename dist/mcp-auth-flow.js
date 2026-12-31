@@ -3,10 +3,11 @@
  *
  * High-level OAuth flow management using the MCP SDK's built-in auth functions.
  */
+import { isDeepStrictEqual } from "node:util";
 import { auth as runSdkAuth, extractWWWAuthenticateParams, LATEST_PROTOCOL_VERSION, RegistrationRejectedError, UnauthorizedError, validateClientMetadataUrl, } from "@modelcontextprotocol/client";
 import { getOAuthCallbackPort, McpOAuthProvider, } from "./mcp-oauth-provider.js";
 import { ensureCallbackServer, waitForCallback, cancelPendingCallback, stopCallbackServer, stopCallbackServerIfIdle, releaseCallbackServer, } from "./mcp-callback-server.js";
-import { getAuthForUrl, getAuthEntry, clearAllCredentials, clearClientInfo, clearCodeVerifier, getOAuthState, clearOAuthState, captureRegistrationAuthority, beginOAuthRegistrationReplacement, captureOrdinaryOAuthWriteAuthority, getAuthStorageIdentity, beginOAuthRevocation, captureBasicEnrollmentAuthority, captureOAuthAuthority, OAuthCredentialStoreError, } from "./mcp-auth.js";
+import { getAuthForUrl, invalidateAuthEntryCache, getAuthEntry, clearAllCredentials, clearClientInfo, clearCodeVerifier, getOAuthState, clearOAuthState, captureRegistrationAuthority, beginOAuthRegistrationReplacement, captureOrdinaryOAuthWriteAuthority, getAuthStorageIdentity, beginOAuthRevocation, captureBasicEnrollmentAuthority, captureOAuthAuthority, OAuthCredentialStoreError, } from "./mcp-auth.js";
 import { isServerDisabled } from "./types.js";
 import { formatTerminalError, interpolateEnvVars } from "./utils.js";
 import { createOAuthFetch, oauthHeaderResolver, resolveOAuthHeaders } from "./mcp-auth-fetch.js";
@@ -584,8 +585,9 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
         }
         const normalizedAuth = getAuthForUrl(serverName, serverUrl, authStorageOptions);
         const savedClient = normalizedAuth?.clientInfo;
-        const reusedDynamicClient = !registrationRetry && !config.clientId && !config.clientMetadataUrl
-            && !config.basicEnrollment && !config.codingEnrollment && savedClient && !savedClient.configPreRegistered
+        const reusedDynamicClient = !registrationRetry && !authProvider.didRegisterDynamicClient && !config.clientId
+            && !authProvider.basicEnrollmentEnabled && !authProvider.codingEnrollmentEnabled && savedClient
+            && savedClient.clientId !== authProvider.clientMetadataUrl && !savedClient.configPreRegistered
             && savedClient.clientId === storedAuth?.clientInfo?.clientId && Array.isArray(savedClient.redirectUris)
             && savedClient.clientId === capturedUrl.searchParams.get("client_id")
             && (await authProvider.discoveryState())?.authorizationServerMetadata?.registration_endpoint
@@ -1065,7 +1067,7 @@ export async function authenticate(serverName, serverUrl, definition, options = 
                     console.warn(`MCP Auth: Failed to open browser for ${serverName}; waiting for manual callback`, { error });
                 }
             }
-            const authorizationResponse = await waitForAuthorizationResponse(callbackPromise, authorizationUrl, oauthState, options.onAuthorizationInput, waitSignal, !registrationRetry && pendingAuth.registrationRetry ? true : undefined).finally(() => { delete pendingAuthentication.backgroundWait; });
+            const authorizationResponse = await waitForAuthorizationResponse(callbackPromise, authorizationUrl, oauthState, options.onAuthorizationInput, waitSignal, options.allowRegistrationRetry !== false && !registrationRetry && pendingAuth.registrationRetry ? true : undefined).finally(() => { delete pendingAuthentication.backgroundWait; });
             if (authorizationResponse.source === "retry-registration") {
                 if (registrationRetry || !pendingAuth.registrationRetry)
                     throw new Error("OAuth registration retry is not available");
@@ -1074,8 +1076,15 @@ export async function authenticate(serverName, serverUrl, definition, options = 
                 }
                 pendingAuth.authority();
                 throwIfAborted(signal);
+                invalidateAuthEntryCache(serverName, authStorageOptions);
+                const current = getAuthForUrl(serverName, serverUrl, authStorageOptions);
+                if (!isDeepStrictEqual(current?.clientInfo, pendingAuth.registrationRetry.clientInfo)
+                    || !isDeepStrictEqual(current?.tokens, pendingAuth.registrationRetry.tokens)) {
+                    throw new Error("Saved OAuth credentials changed; start a new sign-in");
+                }
                 pendingAuthentication.replacingRegistration = true;
                 finishReplacement = beginOAuthRegistrationReplacement(serverName, authStorageOptions);
+                options.onRegistrationRetryStart?.();
                 await clearPendingAuthAndReleaseIfIdle(runtime, serverName, oauthState, authStorageOptions);
                 authority();
                 throwIfAborted(signal);

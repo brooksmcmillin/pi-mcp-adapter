@@ -28,6 +28,7 @@ vi.mock("../init.ts", () => ({
   getFailureAgeSeconds: vi.fn(() => null),
   lazyConnect: vi.fn(),
   markKeepAliveAfterConnect: vi.fn(),
+  recordFailure: vi.fn(),
   updateMetadataCache: vi.fn(),
   updateStatusBar: vi.fn(),
 }));
@@ -57,16 +58,25 @@ describe("authenticateServer", () => {
     ["openMcpPanel", "success"],
     ["openMcpAuthPanel", "success"],
     ["openMcpAuthPanel", "failure"],
+    ["openMcpAuthPanel", "retry cancelled"],
   ] as const)("%s restores the hidden picker after OAuth %s", async (command, outcome) => {
     let finishAuthentication!: () => void;
     let markAuthenticationStarted!: () => void;
     const authenticationStarted = new Promise<void>((resolve) => { markAuthenticationStarted = resolve; });
     const hidden = vi.fn();
     const focus = vi.fn();
-    mocks.authenticate.mockImplementationOnce(async () => {
+    const routeAtReservation = {};
+    const getConnection = vi.fn(() => undefined as object | undefined);
+    const close = vi.fn(async (_name: string) => { getConnection.mockReturnValue(undefined); });
+    const deferKeepAliveUntilConnected = vi.fn();
+    mocks.authenticate.mockImplementationOnce(async (_name, _url, _definition, options) => {
       expect(hidden).toHaveBeenCalledWith(true);
       markAuthenticationStarted();
       await new Promise<void>((resolve) => { finishAuthentication = resolve; });
+      if (outcome === "retry cancelled") {
+        options.onRegistrationRetryStart();
+        throw new Error("authentication cancelled");
+      }
       if (outcome === "failure") throw new Error("authentication failed");
       return "authenticated";
     });
@@ -95,7 +105,8 @@ describe("authenticateServer", () => {
       programmaticConfig: false,
       config: { mcpServers: { sentry: { url: "https://mcp.sentry.dev/mcp", auth: "oauth" } } },
       authStorageOptions: {},
-      manager: { getConnection: () => undefined },
+      manager: { getConnection, retireOAuthRoute: (name: string) => close(name) },
+      lifecycle: { deferKeepAliveUntilConnected },
       failureTracker: new Map(),
       failureMessages: new Map(),
     } as PanelState;
@@ -107,9 +118,12 @@ describe("authenticateServer", () => {
       : commands.openMcpAuthPanel(state, pi, ctx);
 
     await authenticationStarted;
+    getConnection.mockReturnValue(routeAtReservation);
     finishAuthentication();
     await panel;
 
+    expect(close.mock.calls).toEqual(outcome === "retry cancelled" ? [["sentry"]] : []);
+    expect(deferKeepAliveUntilConnected.mock.calls).toEqual(close.mock.calls);
     expect(hidden.mock.calls).toEqual([[true], [false]]);
     expect(focus).toHaveBeenCalledOnce();
   });
@@ -331,6 +345,66 @@ describe("authenticateServer", () => {
     expect(prompt).toContain("Code: ABCD-2345");
     expect(prompt).not.toMatch(/device_code|synthetic-device|access_token|localhost/);
     expect(ui.input).toHaveBeenCalledWith(prompt, undefined, { signal: controller.signal });
+  });
+
+  it.each(["cancel", "success", "newer route", "no route", "ordinary failure"])("retires only the route present at retry reservation: %s", async scenario => {
+    const initialRoute = { status: "connected" };
+    const currentRoute = vi.fn((): typeof initialRoute | undefined => initialRoute);
+    const routeAtReservation = scenario === "no route" ? undefined : { status: "connected" };
+    const close = vi.fn(async () => {});
+    const deferKeepAliveUntilConnected = vi.fn();
+    const reserved = Promise.withResolvers<void>();
+    const finishConsent = Promise.withResolvers<void>();
+    mocks.authenticate.mockImplementationOnce(async (_name, _url, _definition, options) => {
+      currentRoute.mockReturnValue(routeAtReservation);
+      if (scenario !== "ordinary failure") options.onRegistrationRetryStart();
+      reserved.resolve();
+      await finishConsent.promise;
+      if (scenario === "newer route") currentRoute.mockReturnValue({ status: "connected" });
+      if (scenario === "success") return "authenticated";
+      throw new Error("Canceled");
+    });
+    const ui = { notify: vi.fn(), setStatus: vi.fn() };
+    const { authenticateServer } = await import("../commands.ts");
+    const pending = authenticateServer("broker", { mcpServers: { broker: { url: "https://broker.example.test/mcp" } } },
+      { hasUI: true, mode: "tui", ui } as any, vi.fn(), undefined, undefined, undefined,
+      { routes: { manager: { getConnection: currentRoute, retireOAuthRoute: close }, lifecycle: { deferKeepAliveUntilConnected } } as any });
+    await Promise.race([reserved.promise, pending.then(() => { throw new Error("Consent did not start"); })]);
+    try {
+      expect(deferKeepAliveUntilConnected.mock.calls).toEqual(scenario === "ordinary failure" ? [] : [["broker"]]);
+      expect(close).not.toHaveBeenCalled();
+    } finally {
+      finishConsent.resolve();
+    }
+    const result = await pending;
+    expect(result.ok).toBe(scenario === "success");
+    const { isAutomaticRouteRecoverySuppressed } = await import("../session-recovery.ts");
+    expect(isAutomaticRouteRecoverySuppressed(initialRoute as never)).toBe(false);
+    if (routeAtReservation) {
+      expect(isAutomaticRouteRecoverySuppressed(routeAtReservation as never)).toBe(scenario !== "ordinary failure");
+    }
+    if (scenario === "success") expect(result.registrationRetry?.route).toBe(routeAtReservation);
+    else expect(result.registrationRetry).toBeUndefined();
+    expect(close.mock.calls).toEqual(scenario === "cancel" ? [["broker", routeAtReservation]] : []);
+    expect(deferKeepAliveUntilConnected.mock.calls).toEqual(scenario === "ordinary failure" ? [] : [["broker"]]);
+  });
+
+  it.each([false, true])("retires only the captured route on failed cutover (successor: %s)", async successor => {
+    const old = { status: "connected" };
+    const current = { status: "connected" };
+    let published: typeof current | undefined = successor ? current : old;
+    const close = vi.fn(async () => { published = undefined; });
+    const reconnect = vi.fn(async () => { throw new Error("failed handshake"); });
+    const connect = vi.fn(async () => { throw new Error("failed candidate lookup"); });
+    const ui = { notify: vi.fn() };
+    const { reconnectServer } = await import("../commands.ts");
+    expect(await reconnectServer({
+      config: { mcpServers: { broker: { url: "https://broker.example.test/mcp" } } },
+      manager: { getConnection: () => published, connect, reconnect, retireOAuthRoute: close },
+    } as any, { hasUI: true, ui } as any, "broker", { route: old as any })).toBe(false);
+    expect(reconnect).toHaveBeenCalledTimes(successor ? 0 : 1);
+    expect(connect).toHaveBeenCalledTimes(successor ? 1 : 0);
+    expect(published).toBe(successor ? current : undefined);
   });
 
   it("does not cancel pairing when completion dismisses its prompt", async () => {

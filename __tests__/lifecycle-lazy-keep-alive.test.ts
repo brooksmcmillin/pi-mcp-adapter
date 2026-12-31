@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SdkErrorCode, SdkHttpError, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { lazyConnect } from "../init.ts";
 import { McpLifecycleManager } from "../lifecycle.ts";
+import { suppressAutomaticRouteRecovery } from "../session-recovery.ts";
 import { executeCall } from "../proxy-modes.ts";
 import { reconnectServers } from "../commands.ts";
 import type { ToolRefreshResult } from "../server-manager.ts";
@@ -151,6 +152,120 @@ describe("lazy-keep-alive lifecycle", () => {
     await (lifecycle as never as { checkConnections: () => Promise<void> }).checkConnections();
 
     expect(fake.connectCalls).toContain("srv");
+  });
+
+  it("defers keep-alive after canceled consent until an explicit connection succeeds", async () => {
+    const def: ServerDefinition = { url: "https://example.test/mcp", lifecycle: "keep-alive" };
+    lifecycle.markKeepAlive("srv", def);
+    fake.setConnection("srv", "connected");
+    lifecycle.deferKeepAliveUntilConnected("srv");
+    // The retiring route is still connected while a successor handshake fails.
+    await lifecycle.ensureConverged();
+    lifecycle.acknowledgeConnection("srv");
+    expect(fake.refreshToolsCalls).toEqual([]);
+    await fake.close("srv");
+    await lifecycle.ensureConverged();
+    expect(fake.connectCalls).toEqual([]);
+    fake.setConnection("srv", "needs-auth");
+    await lifecycle.ensureConverged();
+    await fake.close("srv");
+    await lifecycle.ensureConverged();
+    expect(fake.connectCalls).toEqual([]);
+    await fake.connect("srv");
+    lifecycle.acknowledgeConnection("srv");
+    // Explicit success clears the hold even if that route fails before a health pass.
+    await fake.close("srv");
+    await lifecycle.ensureConverged();
+    expect(fake.connectCalls).toEqual(["srv", "srv"]);
+  });
+
+  it("does not reconnect when an in-flight health probe fails during OAuth route retirement", async () => {
+    const def: ServerDefinition = { url: "https://example.test/mcp", lifecycle: "keep-alive" };
+    lifecycle.markKeepAlive("srv", def);
+    const stale = fake.setConnection("srv", "connected", "stale-session");
+    const started = Promise.withResolvers<void>();
+    const refresh = Promise.withResolvers<ToolRefreshResult>();
+    vi.spyOn(fake, "refreshTools").mockImplementationOnce(() => {
+      started.resolve();
+      return refresh.promise;
+    });
+
+    const health = lifecycle.ensureConverged();
+    await started.promise;
+    lifecycle.deferKeepAliveUntilConnected("srv");
+    // Retirement has to leave the old route visible until its pending successor settles.
+    expect(fake.getConnection("srv")).toBe(stale);
+    refresh.reject(new SdkHttpError(SdkErrorCode.ClientHttpNotImplemented, "Session not found", { status: 404 }));
+    await health;
+    expect(fake.reconnectCalls).toEqual([]);
+
+    await fake.close("srv");
+    await lifecycle.ensureConverged();
+    expect(fake.connectCalls).toEqual([]);
+    await fake.connect("srv");
+    lifecycle.acknowledgeConnection("srv");
+    await lifecycle.ensureConverged();
+    expect(fake.refreshToolsCalls).toEqual(["srv"]);
+  });
+
+  it.each([false, true])("does not report a superseded health handshake as a failure (existing route: %s)", async existing => {
+    const def: ServerDefinition = { url: "https://example.test/mcp", lifecycle: "keep-alive" };
+    lifecycle.markKeepAlive("srv", def);
+    if (existing) {
+      fake.setConnection("srv", "connected", "old-session");
+      fake.refreshToolsError = new SdkHttpError(SdkErrorCode.ClientHttpNotImplemented, "Session not found", { status: 404 });
+    }
+    const started = Promise.withResolvers<void>();
+    const handshake = Promise.withResolvers<FakeConnection>();
+    vi.spyOn(fake, existing ? "reconnect" : "connect").mockImplementationOnce(() => {
+      started.resolve();
+      return handshake.promise;
+    });
+    const failed = vi.fn();
+    lifecycle.setReconnectFailureCallback(failed);
+
+    const health = lifecycle.ensureConverged();
+    await started.promise;
+    lifecycle.deferKeepAliveUntilConnected("srv");
+    handshake.reject(new Error("OAuth registration retry superseded this sign-in"));
+    await health;
+    expect(failed).not.toHaveBeenCalled();
+
+    await fake.close("srv");
+    await lifecycle.ensureConverged();
+    expect(fake.connectCalls).toEqual([]);
+    await expect(fake.connect("srv")).resolves.toMatchObject({ status: "connected" });
+    expect(fake.connectCalls).toEqual(["srv"]);
+  });
+
+  it.each(["failed", "needs-auth"])("ignores an old health connect settling %s after explicit OAuth cutover", async outcome => {
+    const def: ServerDefinition = { url: "https://example.test/mcp", lifecycle: "keep-alive" };
+    lifecycle.markKeepAlive("srv", def);
+    const started = Promise.withResolvers<void>();
+    const handshake = Promise.withResolvers<FakeConnection>();
+    vi.spyOn(fake, "connect").mockImplementationOnce(() => {
+      started.resolve();
+      return handshake.promise;
+    });
+    const failed = vi.fn();
+    const authRequired = vi.fn();
+    lifecycle.setReconnectFailureCallback(failed);
+    lifecycle.setAuthRequiredCallback(authRequired);
+
+    const health = lifecycle.ensureConverged();
+    await started.promise;
+    lifecycle.deferKeepAliveUntilConnected("srv");
+    const fresh = await fake.connect("srv");
+    lifecycle.acknowledgeConnection("srv");
+    if (outcome === "failed") handshake.reject(new Error("superseded health handshake"));
+    else handshake.resolve({ status: "needs-auth" });
+    await health;
+    expect(failed).not.toHaveBeenCalled();
+    expect(authRequired).not.toHaveBeenCalled();
+    expect(fake.getConnection("srv")).toBe(fresh);
+
+    await lifecycle.ensureConverged();
+    expect(fake.refreshToolsCalls).toEqual(["srv"]);
   });
 
   it("actively refreshes connected keep-alive servers instead of trusting local status", async () => {
@@ -706,7 +821,7 @@ describe("lazy-keep-alive lifecycle", () => {
     expect(manager.connect).toHaveBeenCalledTimes(2);
   });
 
-  it("closes a keep-alive connection when the server is unregistered mid-connect", async () => {
+  it.each([false, true])("closes an unregistered keep-alive connection after its handshake (reserved: %s)", async reserved => {
     const def = makeDefinition("keep-alive");
     lifecycle.registerServer("srv", def);
     lifecycle.markKeepAlive("srv", def);
@@ -726,8 +841,13 @@ describe("lazy-keep-alive lifecycle", () => {
     await Promise.resolve();
     expect(fake.connectCalls).toContain("srv");
 
+    const connection = { status: "connected" } as const;
+    if (reserved) {
+      suppressAutomaticRouteRecovery(connection as never);
+      lifecycle.deferKeepAliveUntilConnected("srv");
+    }
     lifecycle.unregisterServer("srv");
-    resolveConnect({ status: "connected" });
+    resolveConnect(connection);
     await convergence;
 
     expect(fake.closeCalls).toContain("srv");

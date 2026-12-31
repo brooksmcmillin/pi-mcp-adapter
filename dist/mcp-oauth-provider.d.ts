@@ -54,12 +54,14 @@ export declare class McpOAuthProvider implements OAuthClientProvider {
     private callbacks;
     private storageOptions;
     private runtimeSignal?;
-    readonly clientMetadataUrl?: string;
+    clientMetadataUrl?: string;
     private readonly redirectUrlSnapshot;
     private authFetch;
     private active;
     private flowClientInfo;
     private registrationRetry;
+    private registrationInput;
+    didRegisterDynamicClient: boolean;
     private tokenRequestClient;
     private refreshGrant;
     private readonly assertOrdinaryWrite;
@@ -92,6 +94,7 @@ export declare class McpOAuthProvider implements OAuthClientProvider {
     get codingEnrollmentEnabled(): boolean;
     /** Retry consent without changing the saved client/token pair until consent succeeds. */
     retryDynamicRegistration(previous: DynamicRegistrationRetry): void;
+    private assertReplacementPair;
     /** Explicit interactive sign-in only; never serve an old bearer to the SDK. */
     requestEnrollmentConsent(): void;
     runPendingCodingCall<T>(call: () => Promise<T>, options: CodingWaitOptions): Promise<T>;

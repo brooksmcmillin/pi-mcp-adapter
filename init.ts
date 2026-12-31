@@ -34,7 +34,7 @@ import { formatMcpFooterStatus, formatMcpStatus, openUrl, parallelLimit, provide
 import { logger } from "./logger.ts";
 import { logCatalogDiagnostic } from "./server-log.ts";
 import { abortable, throwIfAborted } from "./abort.ts";
-import { getAuthStorageOptions } from "./mcp-auth.ts";
+import { getAuthStorageOptions, isOAuthRegistrationRetryError } from "./mcp-auth.ts";
 import { createOAuthRuntime, hasPendingAuth, shutdownOAuth, type McpOAuthRuntime } from "./mcp-auth-flow.ts";
 import {
   combineAbortSignals,
@@ -84,7 +84,9 @@ export function clearFailure(state: McpExtensionState, serverName: string, resto
   return wasActive;
 }
 
-export function recordFailure(state: McpExtensionState, serverName: string, message: string): void {
+export function recordFailure(state: McpExtensionState, serverName: string, error: unknown): void {
+  if (isOAuthRegistrationRetryError(error)) return;
+  const message = error instanceof Error ? error.message : String(error);
   clearFailure(state, serverName);
   const failedAt = Date.now();
   state.failureTracker.set(serverName, failedAt);
@@ -458,6 +460,9 @@ export async function initializeMcp(
         if (owner.signal.aborted) throw error;
         return { name, definition, resident, connection: null, error: null, transient: false };
       }
+      if (isOAuthRegistrationRetryError(error)) {
+        return { name, definition, resident, connection: null, error: null, transient: false };
+      }
       const transient = isTransientHttpConnectError(error);
       const message = error instanceof Error ? error.message : String(error);
       return { name, definition, resident, connection: null, error: message, transient };
@@ -476,7 +481,8 @@ export async function initializeMcp(
       if (typeof result.definition.auth === "object" || manager.getConnection(result.name)?.status !== "needs-auth") continue;
       const auth = await authenticateServer(
         result.name, config, { hasUI, ui: ui!, cwd, signal: runtimeSignal },
-        openBrowser, runtimeSignal, oauthRuntime, authStorageOptions, { firstBasicEnrollmentOnly: true },
+        openBrowser, runtimeSignal, oauthRuntime, authStorageOptions,
+        { firstBasicEnrollmentOnly: true, allowRegistrationRetry: false },
       );
       owner.throwIfInactive();
       throwIfAborted(runtimeSignal);
@@ -627,7 +633,7 @@ export async function initializeMcp(
               return { name, ok: false };
             }
             const message = error instanceof Error ? error.message : String(error);
-            recordFailure(state, name, message);
+            recordFailure(state, name, error);
             logger.debug(`MCP: direct-tools bootstrap failed for ${name}: ${sanitizeTerminalText(message)}`);
             return { name, ok: false };
           }
@@ -736,6 +742,7 @@ export async function restoreBackgroundTasks(
 export function markKeepAliveAfterConnect(state: McpExtensionState, serverName: string): void {
   const definition = state.config.mcpServers[serverName];
   if (!definition || isServerDisabled(definition)) return;
+  state.lifecycle?.acknowledgeConnection?.(serverName);
   if ((definition.lifecycle ?? "lazy") === "lazy-keep-alive") {
     state.lifecycle.markKeepAlive(serverName, definition);
   }
@@ -1082,7 +1089,7 @@ export async function lazyConnect(
     if (state.config.mcpServers[serverName] !== definition) return false;
     onFailure?.(error);
     const message = error instanceof Error ? error.message : String(error);
-    recordFailure(state, serverName, message);
+    recordFailure(state, serverName, error);
     logger.debug(`MCP: lazy connect failed for ${serverName}: ${sanitizeTerminalText(message)}`);
     updateStatusBar(state);
     return false;

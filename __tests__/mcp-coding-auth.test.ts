@@ -241,8 +241,12 @@ describe("explicit coding conversation replacement", () => {
     expect(result.authorizationUrl).toContain("/broker/authorize")
     const before = b.requests.filter(r => r.route.endsWith("/enroll")).length
     if (outcome === "failure") {
-      const state = new URL(result.authorizationUrl).searchParams.get("state")!
-      await expect(completeAuthFromInput("broker", `https://callback.example/complete?code=bad&state=${state}&iss=https://wrong.example`, opts)).rejects.toThrow(/issuer/)
+      const authorization = new URL(result.authorizationUrl)
+      const callback = new URL(authorization.searchParams.get("redirect_uri")!)
+      callback.searchParams.set("code", "bad")
+      callback.searchParams.set("state", authorization.searchParams.get("state")!)
+      callback.searchParams.set("iss", "https://wrong.example")
+      await expect(completeAuthFromInput("broker", callback.href, opts)).rejects.toThrow(/issuer/)
     } else await shutdownOAuth(opts.runtime)
     const nextRuntime = createOAuthRuntime(); runtimes.push(nextRuntime)
     const nextOpts = { runtime: nextRuntime, authStorageOptions: s }

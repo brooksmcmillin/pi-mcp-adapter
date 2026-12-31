@@ -46,6 +46,18 @@ const ENCRYPTED_FILE_AAD_CONTEXT = 'pi-mcp-adapter.oauth.encrypted-file.v1';
 
 export type OAuthAuthority = () => void;
 
+class OAuthRegistrationRetryError extends Error {}
+
+export function isOAuthRegistrationRetryError(error: unknown): boolean {
+  const seen = new Set<Error>();
+  while (error instanceof Error && !seen.has(error)) {
+    if (error instanceof OAuthRegistrationRetryError) return true;
+    seen.add(error);
+    error = error.cause;
+  }
+  return false;
+}
+
 type OAuthLifecycleRecord = {
   generation: object;
   revocations: number;
@@ -92,13 +104,13 @@ export function captureRegistrationAuthority(serverName: string, options: AuthSt
   const record = getOAuthLifecycleRecord(serverName, options);
   const revision = record.registrationRevision;
   return () => {
-    if (record.registrationRevision !== revision) throw new Error('OAuth registration retry superseded this sign-in');
+    if (record.registrationRevision !== revision) throw new OAuthRegistrationRetryError('OAuth registration retry superseded this sign-in');
   };
 }
 
 export function beginOAuthRegistrationReplacement(serverName: string, options: AuthStorageOptions): () => void {
   const record = getOAuthLifecycleRecord(serverName, options);
-  if (record.registrationReplacement) throw new Error('OAuth registration retry is already in progress in Pi');
+  if (record.registrationReplacement) throw new OAuthRegistrationRetryError('OAuth registration retry is already in progress in Pi');
   const replacement = {};
   record.registrationRevision = replacement;
   record.registrationReplacement = replacement;
@@ -114,7 +126,7 @@ export function captureOrdinaryOAuthWriteAuthority(serverName: string, options: 
   return () => {
     checkRevision();
     if (startedDuringReplacement || record.registrationReplacement) {
-      throw new Error('OAuth registration retry is already in progress in Pi; reconnect after consent');
+      throw new OAuthRegistrationRetryError('OAuth registration retry is already in progress in Pi; reconnect after consent');
     }
   };
 }

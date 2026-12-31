@@ -10,6 +10,7 @@
  * $MCP_OAUTH_DIR or <Pi agent dir>/mcp-oauth.
  */
 export type OAuthAuthority = () => void;
+export declare function isOAuthRegistrationRetryError(error: unknown): boolean;
 /** Capture immutable process-local authority for one server's OAuth lifecycle. */
 export declare function captureOAuthAuthority(serverName: string, assertNow?: boolean, options?: AuthStorageOptions): OAuthAuthority;
 /** Fence delayed registration writes across runtimes that share the same credential slot. */

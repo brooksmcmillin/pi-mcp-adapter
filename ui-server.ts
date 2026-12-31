@@ -521,7 +521,7 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
             sendJson(res, 200, { ok: true, result: approvalBlockedResult(approval, options.serverName, callParams.name) });
             return;
           }
-          const callTool = async (conn: ServerConnection) => {
+          const callTool = async (conn: ServerConnection, beforeReplayDispatch?: () => void) => {
             await options.manager.ensureListen?.(options.serverName, conn);
             const requestOptions = options.manager.getRequestOptions?.(options.serverName);
             return callToolAnsweringExecutorPauses({
@@ -532,6 +532,7 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
               requestOptions,
               signal: requestOptions?.signal,
               call: async (params, callOptions) => {
+                beforeReplayDispatch?.();
                 if (conn.taskSession) {
                   return callToolViaTaskSession(conn.taskSession, {
                     name: params.name,

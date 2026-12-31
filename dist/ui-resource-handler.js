@@ -33,9 +33,10 @@ export class UiResourceHandler {
                         config,
                         ...(options.signal ? { signal: options.signal } : {}),
                         ...(options.onNeedsAuth ? { onNeedsAuth: options.onNeedsAuth } : {}),
-                    }, serverName, async (connection) => {
+                    }, serverName, async (connection, beforeReplayDispatch) => {
                         const refreshRead = await this.manager.prepareResourceUse?.(serverName, uri, connection);
                         const requestOptions = this.manager.getRequestOptions(serverName, options.signal);
+                        beforeReplayDispatch?.();
                         return connection.client.readResource({ uri }, refreshRead ? { ...requestOptions, cacheMode: "refresh" } : requestOptions);
                     });
                 }

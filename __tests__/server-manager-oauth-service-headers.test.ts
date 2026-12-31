@@ -1,12 +1,12 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { McpServerManager } from "../server-manager.ts";
 import { completeAuth, createOAuthRuntime, shutdownOAuth, startAuth } from "../mcp-auth-flow.ts";
 import { waitForCallback } from "../mcp-callback-server.ts";
-import { getAuthForUrl, resetTestAuthSecretStore, updateTokens } from "../mcp-auth.ts";
+import { beginOAuthRegistrationReplacement, getAuthForUrl, resetTestAuthSecretStore, updateTokens } from "../mcp-auth.ts";
 
 const managers: McpServerManager[] = [];
 afterEach(async () => {
@@ -114,6 +114,44 @@ it("requires both service authentication and OAuth for MCP, including refresh an
     // Expiry exercises the real transport's SDK refresh path on reconnect.
     rejectExpiredAccess = true;
     updateTokens("two-gate", { ...getAuthForUrl("two-gate", url)!.tokens!, expiresAt: Date.now() / 1000 - 3600 }, url);
+    const directory = mkdtempSync(join(tmpdir(), "mcp-held-signing-"));
+    const entered = join(directory, "entered");
+    const release = join(directory, "release");
+    const script = join(directory, "sign.cjs");
+    writeFileSync(script, `
+      const fs = require("node:fs");
+      let input = "";
+      process.stdin.on("data", chunk => input += chunk);
+      process.stdin.on("end", () => {
+        const { bodyBase64 } = JSON.parse(input);
+        const grant = new URLSearchParams(Buffer.from(bodyBase64, "base64").toString()).get("grant_type");
+        if (grant !== "refresh_token") return process.stdout.write("{}");
+        fs.writeFileSync(${JSON.stringify(entered)}, "");
+        const gate = setInterval(() => {
+          if (!fs.existsSync(${JSON.stringify(release)})) return;
+          clearInterval(gate);
+          process.stdout.write("{}");
+        }, 5);
+      });
+    `);
+    const pending = manager.connect("two-gate", {
+      ...definition, requestHeadersCommand: { command: process.execPath, args: [script], timeoutMs: 10000 },
+    }).then(connection => connection.status, () => "rejected");
+    let rollback: (() => void) | undefined;
+    try {
+      await expect.poll(() => existsSync(entered), { timeout: 8000 }).toBe(true);
+      rollback = beginOAuthRegistrationReplacement("two-gate", {});
+      writeFileSync(release, "");
+      expect(await pending).not.toBe("connected");
+      expect(grants).toEqual(["authorization_code"]);
+      expect(getAuthForUrl("two-gate", url)?.tokens?.accessToken).toBe("oauth-1");
+    } finally {
+      writeFileSync(release, "");
+      await pending;
+      rollback?.();
+      rmSync(directory, { recursive: true, force: true });
+    }
+    // A fresh explicit connection can still refresh the preserved pair.
     expect((await manager.connect("two-gate", definition)).status).toBe("connected");
     expect(grants).toEqual(["authorization_code", "refresh_token"]);
     expect(getAuthForUrl("two-gate", url)?.tokens?.accessToken).toBe("oauth-2");
@@ -127,7 +165,7 @@ it("requires both service authentication and OAuth for MCP, including refresh an
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
-});
+}, 20000);
 
 it("signs connection-owned cross-origin token and MCP requests, but not provider metadata", async () => {
   const directory = mkdtempSync(join(tmpdir(), "mcp-oauth-signing-"));

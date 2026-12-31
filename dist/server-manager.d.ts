@@ -179,6 +179,7 @@ export declare class McpServerManager {
     removeUiStreamListener(streamToken: string): void;
     getPrompt(name: string, promptName: string, args?: Record<string, string>, signal?: AbortSignal): Promise<GetPromptResult>;
     readResource(name: string, uri: string, signal?: AbortSignal): Promise<ReadResourceResult>;
+    retireOAuthRoute(name: string, expected: ServerConnection): Promise<void>;
     close(name: string): Promise<void>;
     private disposeConnection;
     closeAll(): Promise<void>;

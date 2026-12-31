@@ -15,10 +15,13 @@ export interface McpOAuthRuntime {
 }
 export interface AuthenticateOptions {
     firstBasicEnrollmentOnly?: boolean;
+    allowRegistrationRetry?: boolean;
     onDeviceAuthorization?: DeviceAuthOptions["onDeviceAuthorization"];
     onAuthorizationUrl?: (authorizationUrl: string) => void | Promise<void>;
     /** Opens the authorization URL in a browser; without it the URL is only surfaced. */
     openAuthorizationUrl?: (authorizationUrl: string) => void | Promise<void>;
+    /** Invoked only after an interactive retry acquires the registration slot. */
+    onRegistrationRetryStart?: () => void;
     onAuthorizationInput?: (authorizationUrl: string, signal: AbortSignal, canRetryRegistration?: true) => Promise<string | undefined>;
     authStorageOptions?: AuthStorageOptions;
     signal?: AbortSignal;

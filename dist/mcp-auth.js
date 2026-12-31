@@ -41,6 +41,18 @@ const KEYRING_RECOVERY_TIMEOUT_MS = 10_000;
 const AUTH_CHUNK_MANIFEST_KEY = '__piMcpAdapterOAuthChunked';
 const OAUTH_FILE_KEY_ENV = 'PI_MCP_ADAPTER_OAUTH_FILE_KEY';
 const ENCRYPTED_FILE_AAD_CONTEXT = 'pi-mcp-adapter.oauth.encrypted-file.v1';
+class OAuthRegistrationRetryError extends Error {
+}
+export function isOAuthRegistrationRetryError(error) {
+    const seen = new Set();
+    while (error instanceof Error && !seen.has(error)) {
+        if (error instanceof OAuthRegistrationRetryError)
+            return true;
+        seen.add(error);
+        error = error.cause;
+    }
+    return false;
+}
 // Captured providers/fetches can outlive a module reload; their fences must too.
 const OAUTH_LIFECYCLES = Symbol.for('pi-mcp-adapter.oauth-lifecycles.v1');
 const lifecycleHost = globalThis;
@@ -77,13 +89,13 @@ export function captureRegistrationAuthority(serverName, options) {
     const revision = record.registrationRevision;
     return () => {
         if (record.registrationRevision !== revision)
-            throw new Error('OAuth registration retry superseded this sign-in');
+            throw new OAuthRegistrationRetryError('OAuth registration retry superseded this sign-in');
     };
 }
 export function beginOAuthRegistrationReplacement(serverName, options) {
     const record = getOAuthLifecycleRecord(serverName, options);
     if (record.registrationReplacement)
-        throw new Error('OAuth registration retry is already in progress in Pi');
+        throw new OAuthRegistrationRetryError('OAuth registration retry is already in progress in Pi');
     const replacement = {};
     record.registrationRevision = replacement;
     record.registrationReplacement = replacement;
@@ -99,7 +111,7 @@ export function captureOrdinaryOAuthWriteAuthority(serverName, options) {
     return () => {
         checkRevision();
         if (startedDuringReplacement || record.registrationReplacement) {
-            throw new Error('OAuth registration retry is already in progress in Pi; reconnect after consent');
+            throw new OAuthRegistrationRetryError('OAuth registration retry is already in progress in Pi; reconnect after consent');
         }
     };
 }
